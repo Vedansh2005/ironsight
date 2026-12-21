@@ -1,0 +1,229 @@
+# ironsight
+
+**A lightweight eBPF runtime security and observability agent for Linux, written in Rust.**
+
+![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
+![eBPF](https://img.shields.io/badge/eBPF-Aya-blue)
+![Linux](https://img.shields.io/badge/Linux-5.8%2B-yellow?logo=linux&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green)
+
+ironsight runs small, verified programs **inside the Linux kernel** to watch security-relevant
+activity as it happens, and streams it to a Rust agent with very low overhead. It is similar in
+spirit to [Falco](https://falco.org/) and [Tetragon](https://tetragon.io/), built from scratch
+to show how such tools work.
+
+> **Status: Phase 1 of 8.** Every process execution on the machine is captured in the kernel,
+> with its parent process, and printed as a JSON line. File, network, enrichment, detection
+> rules and the dashboard are on the [roadmap](#roadmap).
+
+```console
+$ sudo ./target/release/ironsight
+[INFO  ironsight] ironsight running: exec events as JSON lines on stdout, Ctrl-C to stop
+{"type":"exec","ts_ns":71543615973,"pid":3597,"ppid":3576,"uid":0,"comm":"ls","filename":"/usr/bin/ls"}
+{"type":"exec","ts_ns":71742292549,"pid":3627,"ppid":3624,"uid":65534,"comm":"id","filename":"/usr/bin/id"}
+```
+
+---
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Quick start](#quick-start)
+- [Event format](#event-format)
+- [Design decisions](#design-decisions)
+- [Project layout](#project-layout)
+- [Development workflow](#development-workflow)
+- [Troubleshooting](#troubleshooting)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph user["User space"]
+        P["any program<br/>(calls fork / execve)"]
+        A["ironsight agent<br/>(Rust + tokio)"]
+        O["stdout<br/>JSON lines"]
+    end
+    subgraph kernel["Linux kernel"]
+        TF["tracepoint<br/>sched_process_fork"]
+        TE["tracepoint<br/>sched_process_exec"]
+        M[("PARENTS<br/>LRU hash map")]
+        RB[("EVENTS<br/>ring buffer")]
+    end
+    P -- fork --> TF
+    P -- execve --> TE
+    TF -- "child → parent" --> M
+    M -- "look up parent" --> TE
+    TE -- "ExecEvent (296 B)" --> RB
+    RB --> A --> O
+```
+
+1. **Load.** At startup the agent reads this kernel's tracepoint layouts from tracefs, patches
+   the field offsets into the embedded eBPF object, then loads it. The kernel **verifier**
+   proves the programs are safe (no crashes, no endless loops, no bad memory reads), and the
+   JIT compiles them to native code.
+2. **Fork hook.** Every time a process creates a child, `sched_process_fork` stores
+   `child pid → parent pid` in an in-kernel LRU hash map.
+3. **Exec hook.** Every time a process runs a new program, `sched_process_exec` reserves a slot
+   directly in the ring buffer and fills in pid, parent pid (from the map), uid, process name,
+   the executed path and a timestamp, then submits it.
+4. **Stream.** The agent sleeps on the ring buffer's file descriptor with tokio, wakes when
+   data arrives, drains every event, decodes it safely and prints one JSON line per event.
+
+## Quick start
+
+### Requirements
+
+| Need | Why |
+|------|-----|
+| Linux kernel **5.8+** | BPF ring buffer |
+| BTF (`/sys/kernel/btf/vmlinux`) | kernel type info (any modern distro kernel: Ubuntu 20.10+, Fedora 31+, Debian 11+) |
+| Rust stable + nightly with `rust-src` | userspace builds on stable; the eBPF crate needs nightly to build `core` for the BPF target |
+| `bpf-linker` | links Rust code into a BPF object file |
+| root, or `CAP_BPF` + `CAP_PERFMON` | loading programs into the kernel is privileged |
+
+The agent builds and runs **only on Linux** (WSL2 works too). You can edit the code on any OS.
+
+### 1. Install the toolchain (Ubuntu / Debian)
+
+```bash
+sudo apt update && sudo apt install -y build-essential pkg-config git curl zstd
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+rustup toolchain install nightly --component rust-src
+# Prebuilt bpf-linker. `cargo install bpf-linker` needs a matching system LLVM and usually fails.
+curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-$(uname -m)-unknown-linux-musl.tar.zst | tar --zstd -x -C ~/.cargo/bin
+```
+
+### 2. Clone and check your machine
+
+```bash
+git clone https://github.com/Vedansh2005/ironsight.git && cd ironsight
+./scripts/check-env.sh      # OK / MISSING for each requirement, with the exact fix command
+```
+
+### 3. Build, test, run
+
+```bash
+cargo build --release       # also compiles the eBPF programs and embeds them in the binary
+cargo test --release
+cargo run --release         # runs through `sudo -E` (see .cargo/config.toml)
+```
+
+Open another terminal and run anything (`ls`, `cat /etc/hostname`, `curl …`). Each command
+appears as a JSON line. Stop with **Ctrl-C**.
+
+Logs go to **stderr** and events to **stdout**, so you can pipe or save the events:
+
+```bash
+sudo ./target/release/ironsight > events.jsonl          # save
+sudo ./target/release/ironsight | grep '"comm":"bash"'  # filter
+RUST_LOG=debug sudo -E ./target/release/ironsight       # also show the detected offsets
+```
+
+## Event format
+
+```json
+{"type":"exec","ts_ns":71543615973,"pid":3597,"ppid":3576,"uid":0,"comm":"ls","filename":"/usr/bin/ls"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `type` | event kind (`exec` for now) |
+| `ts_ns` | nanoseconds since boot (`CLOCK_MONOTONIC`) |
+| `pid` | process ID after the exec |
+| `ppid` | parent process ID; `0` if the parent was created before the agent started |
+| `uid` | real user ID of the process |
+| `comm` | process name, max 15 characters (kernel limit) |
+| `filename` | path passed to `execve`, max 255 bytes |
+
+PIDs are **kernel-global**. Inside a PID namespace (containers, WSL2) `ps` shows different
+numbers; on a normal Linux host they match.
+
+## Design decisions
+
+| Decision | Why | Trade-off |
+|----------|-----|-----------|
+| **Tracepoints**, not kprobes | stable kernel interface; kprobes hook internal functions that get renamed or inlined | only the fields the tracepoint exposes |
+| **BPF ring buffer**, not perf buffer | one buffer shared by all CPUs: less memory, events stay in order, reserve-then-submit with no extra copy | needs kernel 5.8+ |
+| **Parent PID from a fork hook** | the exec tracepoint has no ppid; reading `task_struct` from Rust would hard-code struct offsets for one kernel | processes forked before the agent started get `ppid: 0` |
+| **LRU hash map** for `PARENTS` | can never fill up or leak memory; the oldest entries are evicted | a very old entry can be evicted on a busy host |
+| **Field offsets read at runtime** | tracepoint layouts change: `sched_process_fork.child_pid` is at byte 44 on 5.15 but byte 20 on 6.18 | needs tracefs mounted (it is by default) |
+| **Event written straight into the ring buffer** | eBPF stacks are only 512 bytes and the event is 296 bytes | — |
+| **Drop instead of block** when the buffer is full | a security agent must never slow the machine down | events can be lost under extreme load (to be measured in Phase 7) |
+| **Safe decoding in userspace** | bytes are length-checked and read field by field instead of cast to a struct | slightly more code |
+
+`unsafe` in userspace is limited to two library calls (`setrlimit`, tokio `AsyncFd`
+registration), each with a `SAFETY` comment.
+
+## Project layout
+
+```
+ironsight/
+├── agent/                 userspace agent (binary: ironsight)
+│   ├── build.rs           compiles agent-ebpf for the BPF target and embeds it
+│   └── src/main.rs        loading, offset detection, ring-buffer reader, JSON output, tests
+├── agent-ebpf/            kernel side: no_std Rust compiled to BPF bytecode
+│   └── src/main.rs        sched_process_fork + sched_process_exec programs, maps
+├── agent-common/          no_std #[repr(C)] types shared by kernel and userspace
+│   └── src/lib.rs         ExecEvent
+├── dashboard/             React + TypeScript + Vite web UI (placeholder until Phase 6)
+├── scripts/check-env.sh   checks a Linux machine has everything needed
+└── .cargo/config.toml     makes `cargo run` use sudo
+```
+
+The workspace follows the official [aya-template](https://github.com/aya-rs/aya-template):
+`agent/build.rs` uses `aya-build` to compile the eBPF crate, so a plain `cargo build` does
+everything (no `cargo xtask` needed).
+
+## Development workflow
+
+- **Edit anywhere, run on Linux.** `.gitattributes` forces LF line endings, so files edited on
+  Windows still work after `git pull` on Linux.
+- **WSL2 on Windows:** `wsl --install -d Ubuntu-24.04`, then follow the Quick start inside it.
+  Clone into the Linux filesystem (`~/ironsight`), not `/mnt/c/...`, which is slow.
+- **Checks before committing:**
+
+  ```bash
+  cargo fmt --all --check
+  cargo clippy --release --all-targets -- -D warnings
+  cargo test --release
+  ```
+
+- **Inspect what is loaded** while the agent runs (needs `bpftool`, from `linux-tools-generic`):
+
+  ```bash
+  sudo bpftool prog show | grep -A3 sched_process
+  sudo bpftool map show | grep -A1 -E 'EVENTS|PARENTS'
+  ```
+
+- **Dashboard:** `cd dashboard && npm install && npm run dev`
+
+## Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| `could not find llvm-config` while installing bpf-linker | use the prebuilt download from the Quick start instead of `cargo install` |
+| `Operation not permitted` when running | run with `sudo` (`cargo run` already does) |
+| `tracefs format for sched:… not found` | `sudo mount -t tracefs nodev /sys/kernel/tracing` |
+| build fails with `rust-src` / `core` errors | `rustup toolchain install nightly --component rust-src` |
+| PIDs don't match `ps` | you're in a PID namespace (container, WSL2); see [Event format](#event-format) |
+
+## Roadmap
+
+- [x] **Phase 0:** workspace, toolchain check, smoke-test eBPF program
+- [x] **Phase 1:** process exec events with parent PID, through a ring buffer, as JSON
+- [ ] **Phase 2:** sensitive file opens and outbound TCP connections, filtered in-kernel
+- [ ] **Phase 3:** enrichment: process tree, user, container ID
+- [ ] **Phase 4:** YAML detection rules with hot reload and property-based tests
+- [ ] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
+- [ ] **Phase 6:** React dashboard: live feed, alerts, process tree, events/sec chart
+- [ ] **Phase 7:** benchmarks: max events/sec, CPU and memory overhead, in-kernel filtering on vs off
+- [ ] **Phase 8:** config, Docker + Kubernetes DaemonSet, CI, architecture docs, safe demo attack
+
+## License
+
+Userspace code: [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+eBPF code: [MIT](LICENSE-MIT) or [GPL-2.0](LICENSE-GPL2), at your option. The kernel
+requires a GPL-compatible license for most BPF helpers.

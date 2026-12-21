@@ -1,0 +1,3 @@
+# Loading eBPF programs needs root (CAP_BPF + CAP_PERFMON), so `cargo run` goes through sudo.
+[target."cfg(all())"]
+runner = "sudo -E"

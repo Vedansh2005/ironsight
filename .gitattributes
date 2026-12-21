@@ -1,0 +1,2 @@
+# Edited on Windows, run on Linux: force LF so shell scripts and sources work after `git pull`.
+* text=auto eol=lf

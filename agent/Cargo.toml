@@ -1,0 +1,28 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-common = { path = "../agent-common" }
+
+anyhow = { workspace = true, default-features = true }
+aya = { workspace = true }
+env_logger = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }
+
+[build-dependencies]
+anyhow = { workspace = true }
+aya-build = { workspace = true }
+cargo_metadata = { workspace = true }
+# Listed so cargo rebuilds the agent when the eBPF crate changes; build.rs compiles it for the BPF target.
+agent-ebpf = { path = "../agent-ebpf" }
+
+[[bin]]
+name = "ironsight"
+path = "src/main.rs"
