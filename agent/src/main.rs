@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use agent_common::{RINGBUF_BYTES, off, stats};
+use agent_common::{FILENAME_LEN, RINGBUF_BYTES, is_sensitive_path, off, stats};
 use anyhow::Context as _;
 use aya::{
     EbpfLoader,
@@ -55,6 +55,10 @@ struct Args {
     /// Built dashboard to serve at / (run `npm run build` in dashboard/ first).
     #[arg(long, default_value = "dashboard/dist")]
     dashboard_dir: PathBuf,
+    /// Send every file open to userspace and filter there instead of in the kernel
+    /// (same output, much more work; used to benchmark in-kernel filtering).
+    #[arg(long)]
+    no_kernel_filter: bool,
 }
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
@@ -104,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
         .override_global("PIDNS_DEV", &pidns.dev(), true)
         .override_global("PIDNS_INO", &pidns.ino(), true)
         .override_global("AGENT_PID", &agent_pid, true)
+        .override_global("FILTER_OPENS", &u32::from(!args.no_kernel_filter), true)
         .load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/ironsight"
@@ -157,6 +162,9 @@ async fn main() -> anyhow::Result<()> {
 
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
+    // The kernel only wakes us once 64 KiB are waiting (see WAKEUP_BYTES in agent-ebpf);
+    // this timer picks up quieter traffic, so an event waits at most 20 ms.
+    let mut drain = tokio::time::interval(Duration::from_millis(20));
     let mut every_second = tokio::time::interval(Duration::from_secs(1));
     let mut rules_check = tokio::time::interval(Duration::from_secs(2));
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
@@ -164,25 +172,8 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             res = &mut ctrl_c => { res?; break; }
-            guard = ring.readable_mut() => {
-                let mut guard = guard?;
-                while let Some(item) = guard.get_inner_mut().next() {
-                    let Some(event) = event::parse(&item) else { continue };
-                    let mut record = table.record(event);
-                    record.time = clock.time(record.ts_ns);
-                    metrics.events[record.detail.index()].fetch_add(1, Relaxed);
-                    out.emit(&record)?;
-                    for alert in rules.evaluate(&record) {
-                        let p = &alert.event.process;
-                        let what = if p.cmdline.is_empty() { &p.name } else { &p.cmdline };
-                        warn!("ALERT [{}] {}: {what} (pid {})", alert.severity.as_str(), alert.rule, p.pid);
-                        metrics.alert(&alert.rule, alert.severity);
-                        out.emit(&alert)?;
-                    }
-                }
-                guard.clear_ready();
-                out.flush()?;
-            }
+            guard = ring.readable_mut() => guard?.clear_ready(),
+            _ = drain.tick() => {}
             _ = every_second.tick() => {
                 for (i, last) in last_counts.iter_mut().enumerate() {
                     let now = metrics.events[i].load(Relaxed);
@@ -208,10 +199,52 @@ async fn main() -> anyhow::Result<()> {
                 debug!("process table: {} processes, {removed} swept", table.len());
             }
         }
+        // Whatever woke us, handle everything that is waiting in the ring buffer.
+        while let Some(item) = ring.get_mut().next() {
+            let Some(event) = event::parse(&item) else {
+                continue;
+            };
+            metrics.events[event.detail.index()].fetch_add(1, Relaxed);
+            // With --no-kernel-filter, apply the kernel's path filter here instead.
+            if let Detail::Open { file } = &event.detail
+                && args.no_kernel_filter
+                && !sensitive(&file.path)
+            {
+                continue;
+            }
+            let mut record = table.record(event);
+            record.time = clock.time(record.ts_ns);
+            out.emit(&record)?;
+            for alert in rules.evaluate(&record) {
+                let p = &alert.event.process;
+                let what = if p.cmdline.is_empty() {
+                    &p.name
+                } else {
+                    &p.cmdline
+                };
+                warn!(
+                    "ALERT [{}] {}: {what} (pid {})",
+                    alert.severity.as_str(),
+                    alert.rule,
+                    p.pid
+                );
+                metrics.alert(&alert.rule, alert.severity);
+                out.emit(&alert)?;
+            }
+        }
+        out.flush()?;
     }
     out.flush()?;
     info!("exiting");
     Ok(())
+}
+
+/// The same matcher the kernel uses (shared from agent-common).
+fn sensitive(path: &str) -> bool {
+    let mut buf = [0u8; FILENAME_LEN];
+    let n = path.len().min(FILENAME_LEN - 1);
+    buf[..n].copy_from_slice(&path.as_bytes()[..n]);
+    is_sensitive_path(&buf, n)
 }
 
 fn tracepoint_field_offset(category: &str, event: &str, field: &str) -> anyhow::Result<u32> {

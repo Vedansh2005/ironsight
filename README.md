@@ -12,7 +12,7 @@ activity as it happens, and streams it to a Rust agent with very low overhead. I
 spirit to [Falco](https://falco.org/) and [Tetragon](https://tetragon.io/), built from scratch
 to show how such tools work.
 
-> **Status: Phase 6 of 8.** Process executions and exits, opens of sensitive files (filtered
+> **Status: Phase 7 of 8.** Process executions and exits, opens of sensitive files (filtered
 > inside the kernel) and outbound TCP connections are captured, enriched with the process
 > tree, user, command line and container ID, and checked against hot-reloaded YAML
 > [detection rules](#detection-rules). Events and alerts go to JSON lines (stdout and a file),
@@ -37,6 +37,7 @@ $ sudo ./target/release/ironsight
 - [Detection rules](#detection-rules)
 - [Outputs](#outputs)
 - [Dashboard](#dashboard)
+- [Performance](#performance)
 - [Design decisions](#design-decisions)
 - [Project layout](#project-layout)
 - [Development workflow](#development-workflow)
@@ -250,6 +251,22 @@ batches incoming messages every 250 ms, so a burst of thousands of events costs 
 and it reconnects on its own if the agent restarts. Under WSL2, open the page from Windows at
 `http://localhost:9090/`.
 
+## Performance
+
+Measured with [`scripts/bench.sh`](scripts/bench.sh) on a 12-vCPU WSL2 VM; full results and
+method in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| | |
+|---|---|
+| Agent memory | ~9 MB RSS |
+| Kernel cost per call | file open 0.65 µs (incl. path filter), TCP state change 0.51 µs, exec 6.3 µs |
+| In-kernel filtering, open storm | agent CPU 1.6 % vs 11 % of a core without it |
+| In-kernel filtering, process churn | 0 events dropped vs 184 499 without it |
+| Peak intake (no filter, 12 CPUs) | ~195 000 events/s at 24 % of a core |
+
+Benchmarking also found that waking the agent for every event made a TCP connection storm
+~45 % slower; batching ring-buffer wakeups cut the connect hook from 2.6 µs to 0.5 µs per call.
+
 ## Design decisions
 
 | Decision | Why | Trade-off |
@@ -334,7 +351,7 @@ everything (no `cargo xtask` needed).
 - [x] **Phase 4:** YAML detection rules with hot reload and property-based tests
 - [x] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
 - [x] **Phase 6:** React dashboard: live feed, alerts, process tree, events/sec chart
-- [ ] **Phase 7:** benchmarks: max events/sec, CPU and memory overhead, in-kernel filtering on vs off
+- [x] **Phase 7:** benchmarks: max events/sec, CPU and memory overhead, in-kernel filtering on vs off
 - [ ] **Phase 8:** config, Docker + Kubernetes DaemonSet, CI, architecture docs, safe demo attack
 
 ## License

@@ -19,7 +19,7 @@ use agent_common::{
 };
 use aya_ebpf::{
     EbpfContext,
-    bindings::{BPF_RB_AVAIL_DATA, bpf_pidns_info},
+    bindings::{BPF_RB_AVAIL_DATA, BPF_RB_FORCE_WAKEUP, BPF_RB_NO_WAKEUP, bpf_pidns_info},
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
         generated::{
@@ -45,6 +45,9 @@ static PIDNS_INO: u64 = 0;
 /// The agent's own PID: its own file reads must not become events about itself.
 #[unsafe(no_mangle)]
 static AGENT_PID: u32 = 0;
+/// 1: drop non-sensitive opens in the kernel. 0: send every open to userspace (for benchmarks).
+#[unsafe(no_mangle)]
+static FILTER_OPENS: u32 = 1;
 
 /// Kernel -> userspace event stream.
 #[map]
@@ -89,13 +92,24 @@ fn reserve<T: 'static>() -> Option<RingBufEntry<T>> {
     entry
 }
 
+/// Wake the agent only once this much data is waiting. Waking it for every event costs an
+/// interrupt plus a context switch per event; the agent also drains the buffer every 20 ms,
+/// so a lone event never waits longer than that.
+const WAKEUP_BYTES: u64 = 64 * 1024;
+
 /// Sends a filled event and records how much data is waiting for userspace.
 #[inline(always)]
 fn submit<T>(entry: RingBufEntry<T>) {
-    entry.submit(0);
+    let backlog = EVENTS.query(BPF_RB_AVAIL_DATA as u64);
+    let wake = if backlog >= WAKEUP_BYTES {
+        BPF_RB_FORCE_WAKEUP
+    } else {
+        BPF_RB_NO_WAKEUP
+    };
+    entry.submit(wake as u64);
     if let Some(b) = STATS.get_ptr_mut(stats::BACKLOG) {
         // SAFETY: our own per-CPU slot.
-        unsafe { *b = EVENTS.query(BPF_RB_AVAIL_DATA as u64) };
+        unsafe { *b = backlog };
     }
 }
 
@@ -226,7 +240,8 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
     };
     // In-kernel filter: most opens are uninteresting, so they never leave the kernel.
     // SAFETY: `path` is valid for FILENAME_LEN bytes; `len` includes the NUL.
-    if len <= 0 || !is_sensitive_path(unsafe { &*path }, (len - 1) as usize) {
+    let filter = unsafe { read_volatile(&FILTER_OPENS) } != 0;
+    if len <= 0 || (filter && !is_sensitive_path(unsafe { &*path }, (len - 1) as usize)) {
         return 0;
     }
     let Some(mut entry) = reserve::<OpenEvent>() else {
