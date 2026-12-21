@@ -1,31 +1,37 @@
-//! Kernel side: two tracepoint programs.
-//! - sched_process_fork remembers child pid -> parent pid in PARENTS.
-//! - sched_process_exec builds an ExecEvent (looking up the parent) and sends it to userspace.
+//! Kernel side: tracepoint programs that turn kernel activity into events.
+//! - sched_process_fork: remembers child pid -> parent pid in PARENTS.
+//! - sched_process_exec: every program execution.
+//! - sys_enter_openat:   opens of sensitive paths (filtered here, in the kernel).
+//! - inet_sock_set_state: outbound TCP connections.
 #![no_std]
 #![no_main]
 
-use core::ptr::{addr_of_mut, read_volatile};
+use core::{
+    mem::MaybeUninit,
+    ptr::{addr_of_mut, read_volatile},
+};
 
-use agent_common::{COMM_LEN, ExecEvent, FILENAME_LEN};
+use agent_common::{
+    AF_INET6, COMM_LEN, ConnectEvent, EventKind, ExecEvent, FILENAME_LEN, Header, IPPROTO_TCP,
+    OpenEvent, TCP_ESTABLISHED, TCP_SYN_SENT, is_sensitive_path, off,
+};
 use aya_ebpf::{
     EbpfContext,
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
-        generated::bpf_probe_read_kernel_str,
+        generated::{bpf_probe_read_kernel, bpf_probe_read_kernel_str, bpf_probe_read_user_str},
     },
     macros::{map, tracepoint},
-    maps::{LruHashMap, RingBuf},
+    maps::{LruHashMap, PerCpuArray, RingBuf},
     programs::TracePointContext,
 };
 
-// Tracepoint field offsets differ between kernels (e.g. child_pid is at 44 on 5.15, 20 on 6.18),
-// so userspace reads them from tracefs and patches these constants in before loading.
+/// Tracepoint field offsets (indexed by `agent_common::off`), patched in by userspace before
+/// loading because they differ between kernels.
 #[unsafe(no_mangle)]
-static CHILD_PID_OFFSET: u32 = 0;
-#[unsafe(no_mangle)]
-static FILENAME_OFFSET: u32 = 0;
+static OFFSETS: [u32; off::COUNT] = [0; off::COUNT];
 
-/// Kernel -> userspace event stream. shortcut: 256 KiB holds ~880 events; Phase 7 sizes it from benchmarks.
+/// Kernel -> userspace event stream. shortcut: 256 KiB; Phase 7 sizes it from benchmarks.
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
@@ -33,13 +39,46 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 #[map]
 static PARENTS: LruHashMap<u32, u32> = LruHashMap::with_max_entries(65536, 0);
 
+/// Socket address -> who called connect(). The handshake finishes later, usually in softirq
+/// context where "current" is an unrelated task, so we remember the process at SYN_SENT.
+#[map]
+static CONNECTING: LruHashMap<u64, Header> = LruHashMap::with_max_entries(16384, 0);
+
+/// Per-CPU scratch for a path: 256 bytes is too much for the 512-byte eBPF stack.
+#[map]
+static SCRATCH: PerCpuArray<[u8; FILENAME_LEN]> = PerCpuArray::with_max_entries(1, 0);
+
+#[inline(always)]
+fn offset(i: usize) -> usize {
+    // SAFETY: reading our own read-only global. Volatile so the compiler can't constant-fold
+    // the placeholder 0 that userspace replaces at load time.
+    unsafe { read_volatile(&OFFSETS[i]) as usize }
+}
+
+/// Fills the process fields of an event from the current task.
+///
+/// # Safety
+/// `h` must point at writable memory for a `Header`.
+#[inline(always)]
+unsafe fn fill_header(h: *mut Header, kind: EventKind) {
+    let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    // Every field is plain integers/bytes, so writing through the raw pointer never drops anything.
+    unsafe {
+        (*h).kind = kind as u32;
+        (*h).pid = pid;
+        (*h).ts_ns = bpf_ktime_get_ns();
+        (*h).uid = bpf_get_current_uid_gid() as u32;
+        (*h).ppid = PARENTS.get(pid).copied().unwrap_or(0);
+        (*h).comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
+    }
+}
+
 #[tracepoint]
 pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
     // The fork tracepoint runs in the parent, so "current" is the parent process.
     let parent = (bpf_get_current_pid_tgid() >> 32) as u32;
     // SAFETY: read_at uses bpf_probe_read_kernel, which fails safely on a bad address.
-    let offset = unsafe { read_volatile(&CHILD_PID_OFFSET) } as usize;
-    if let Ok(child) = unsafe { ctx.read_at::<u32>(offset) } {
+    if let Ok(child) = unsafe { ctx.read_at::<u32>(offset(off::FORK_CHILD_PID)) } {
         let _ = PARENTS.insert(child, parent, 0);
     }
     0
@@ -47,28 +86,18 @@ pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
 
 #[tracepoint]
 pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
-    // Reserve space directly in the ring buffer: no copy, and the 296-byte event stays off the
-    // 512-byte eBPF stack. None means the buffer is full and this event is dropped.
+    // Reserve space directly in the ring buffer: no copy, and the event stays off the stack.
+    // None means the buffer is full and this event is dropped.
     let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else {
         return 0;
     };
     let ev = entry.as_mut_ptr();
-    let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
-
-    // SAFETY: `ev` points at our reserved, correctly sized and aligned slot. Every field is
-    // plain integers/bytes, so writing through the raw pointer never drops anything.
+    // SAFETY: `ev` points at our reserved, correctly sized and aligned slot.
     unsafe {
-        (*ev).ts_ns = bpf_ktime_get_ns();
-        (*ev).pid = pid;
-        (*ev).ppid = PARENTS.get(pid).copied().unwrap_or(0);
-        (*ev).uid = bpf_get_current_uid_gid() as u32;
-        (*ev).comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
-
-        // `filename` is a __data_loc field: a u32 whose low 16 bits give where the string
-        // starts, counted from the start of the tracepoint record.
-        let loc = ctx
-            .read_at::<u32>(read_volatile(&FILENAME_OFFSET) as usize)
-            .unwrap_or(0);
+        fill_header(addr_of_mut!((*ev).header), EventKind::Exec);
+        // `filename` is a __data_loc field: the low 16 bits say where the string starts,
+        // counted from the start of the tracepoint record.
+        let loc = ctx.read_at::<u32>(offset(off::EXEC_FILENAME)).unwrap_or(0);
         let src = ctx.as_ptr().cast::<u8>().add((loc & 0xffff) as usize);
         let dst = addr_of_mut!((*ev).filename);
         if bpf_probe_read_kernel_str(dst.cast(), FILENAME_LEN as u32, src.cast()) < 0 {
@@ -77,6 +106,112 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     }
     entry.submit(0);
     0
+}
+
+#[tracepoint]
+pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
+    let Some(path) = SCRATCH.get_ptr_mut(0) else {
+        return 0;
+    };
+    // SAFETY: the filename is a pointer into the calling process's memory;
+    // bpf_probe_read_user_str fails safely if it is bad. `path` is our per-CPU slot.
+    let len = unsafe {
+        let Ok(src) = ctx.read_at::<u64>(offset(off::OPENAT_FILENAME)) else {
+            return 0;
+        };
+        bpf_probe_read_user_str(path.cast(), FILENAME_LEN as u32, src as *const _)
+    };
+    // In-kernel filter: most opens are uninteresting, so they never leave the kernel.
+    // SAFETY: `path` is valid for FILENAME_LEN bytes; `len` includes the NUL.
+    if len <= 0 || !is_sensitive_path(unsafe { &*path }, (len - 1) as usize) {
+        return 0;
+    }
+    let Some(mut entry) = EVENTS.reserve::<OpenEvent>(0) else {
+        return 0;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is our reserved slot; `path` holds FILENAME_LEN readable bytes.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), EventKind::Open);
+        (*ev).flags = ctx.read_at::<u32>(offset(off::OPENAT_FLAGS)).unwrap_or(0);
+        (*ev)._pad = 0;
+        let dst = addr_of_mut!((*ev).filename);
+        bpf_probe_read_kernel(dst.cast(), FILENAME_LEN as u32, path.cast());
+    }
+    entry.submit(0);
+    0
+}
+
+#[tracepoint]
+pub fn inet_sock_set_state(ctx: TracePointContext) -> u32 {
+    let _ = on_sock_state(&ctx);
+    0
+}
+
+fn on_sock_state(ctx: &TracePointContext) -> Result<(), i32> {
+    // SAFETY (all read_at calls): they use bpf_probe_read_kernel, which fails safely.
+    let read = |i| unsafe { ctx.read_at::<u16>(offset(i)) };
+    if read(off::NET_PROTOCOL)? != IPPROTO_TCP {
+        return Ok(());
+    }
+    let (old, new, sk) = unsafe {
+        (
+            ctx.read_at::<i32>(offset(off::NET_OLDSTATE))?,
+            ctx.read_at::<i32>(offset(off::NET_NEWSTATE))?,
+            ctx.read_at::<u64>(offset(off::NET_SKADDR))?,
+        )
+    };
+
+    if new == TCP_SYN_SENT {
+        // Still inside connect(), in the calling process: remember who it is.
+        let mut h = MaybeUninit::<Header>::uninit();
+        // SAFETY: fill_header writes every field, so assume_init is sound.
+        let h = unsafe {
+            fill_header(h.as_mut_ptr(), EventKind::Connect);
+            h.assume_init()
+        };
+        CONNECTING.insert(sk, h, 0)?;
+        return Ok(());
+    }
+    if old != TCP_SYN_SENT {
+        return Ok(());
+    }
+
+    // Leaving SYN_SENT: handshake done (ESTABLISHED) or failed. Ports and addresses are final now.
+    // SAFETY: plain copy of a map value.
+    let Some(h) = (unsafe { CONNECTING.get(sk) }).copied() else {
+        return Ok(());
+    };
+    let _ = CONNECTING.remove(sk);
+    // Read everything before reserving: a reserved slot must be submitted or discarded on every path.
+    let family = read(off::NET_FAMILY)?;
+    let (sport, dport) = (read(off::NET_SPORT)?, read(off::NET_DPORT)?);
+    let (mut saddr, mut daddr) = ([0u8; 16], [0u8; 16]);
+    unsafe {
+        if family == AF_INET6 {
+            saddr = ctx.read_at(offset(off::NET_SADDR_V6))?;
+            daddr = ctx.read_at(offset(off::NET_DADDR_V6))?;
+        } else {
+            saddr[..4].copy_from_slice(&ctx.read_at::<[u8; 4]>(offset(off::NET_SADDR))?);
+            daddr[..4].copy_from_slice(&ctx.read_at::<[u8; 4]>(offset(off::NET_DADDR))?);
+        }
+    }
+
+    let Some(mut entry) = EVENTS.reserve::<ConnectEvent>(0) else {
+        return Ok(());
+    };
+    entry.write(ConnectEvent {
+        header: h,
+        family,
+        sport,
+        dport,
+        established: (new == TCP_ESTABLISHED) as u8,
+        _pad: 0,
+        saddr,
+        daddr,
+    });
+    entry.submit(0);
+    Ok(())
 }
 
 #[cfg(not(test))]

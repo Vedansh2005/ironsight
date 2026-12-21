@@ -12,15 +12,16 @@ activity as it happens, and streams it to a Rust agent with very low overhead. I
 spirit to [Falco](https://falco.org/) and [Tetragon](https://tetragon.io/), built from scratch
 to show how such tools work.
 
-> **Status: Phase 1 of 8.** Every process execution on the machine is captured in the kernel,
-> with its parent process, and printed as a JSON line. File, network, enrichment, detection
-> rules and the dashboard are on the [roadmap](#roadmap).
+> **Status: Phase 2 of 8.** Process executions, opens of sensitive files (filtered inside the
+> kernel) and outbound TCP connections are captured and printed as JSON lines. Enrichment,
+> detection rules and the dashboard are on the [roadmap](#roadmap).
 
 ```console
 $ sudo ./target/release/ironsight
-[INFO  ironsight] ironsight running: exec events as JSON lines on stdout, Ctrl-C to stop
+[INFO  ironsight] ironsight running: events as JSON lines on stdout, Ctrl-C to stop
 {"type":"exec","ts_ns":71543615973,"pid":3597,"ppid":3576,"uid":0,"comm":"ls","filename":"/usr/bin/ls"}
-{"type":"exec","ts_ns":71742292549,"pid":3627,"ppid":3624,"uid":65534,"comm":"id","filename":"/usr/bin/id"}
+{"type":"open","ts_ns":30951426161,"pid":1126,"ppid":1103,"uid":0,"comm":"cat","path":"/etc/passwd","flags":0}
+{"type":"connect","ts_ns":31028356972,"pid":1133,"ppid":1103,"uid":0,"comm":"curl","saddr":"172.31.199.188","sport":33302,"daddr":"172.66.147.243","dport":443,"established":true}
 ```
 
 ---
@@ -121,19 +122,23 @@ RUST_LOG=debug sudo -E ./target/release/ironsight       # also show the detected
 
 ## Event format
 
-```json
-{"type":"exec","ts_ns":71543615973,"pid":3597,"ppid":3576,"uid":0,"comm":"ls","filename":"/usr/bin/ls"}
-```
+Every event has these fields, describing the process that caused it:
 
 | Field | Meaning |
 |-------|---------|
-| `type` | event kind (`exec` for now) |
+| `type` | `exec`, `open` or `connect` |
 | `ts_ns` | nanoseconds since boot (`CLOCK_MONOTONIC`) |
-| `pid` | process ID after the exec |
-| `ppid` | parent process ID; `0` if the parent was created before the agent started |
-| `uid` | real user ID of the process |
+| `pid` / `ppid` | process and parent; `ppid` is `0` if the parent was created before the agent started |
+| `uid` | real user ID |
 | `comm` | process name, max 15 characters (kernel limit) |
-| `filename` | path passed to `execve`, max 255 bytes |
+
+Plus, per type:
+
+| Type | Source | Extra fields |
+|------|--------|--------------|
+| `exec` | `sched:sched_process_exec` | `filename`: path passed to `execve` (max 255 bytes) |
+| `open` | `syscalls:sys_enter_openat`, **filtered in the kernel** to `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/sudoers*` and any path containing `/.ssh/` | `path` (as passed, may be relative), `flags` (`O_*` bits; 0 = read-only) |
+| `connect` | `sock:inet_sock_set_state` (TCP, IPv4 and IPv6) | `saddr`, `sport`, `daddr`, `dport`, `established` (`false` = the attempt failed) |
 
 PIDs are **kernel-global**. Inside a PID namespace (containers, WSL2) `ps` shows different
 numbers; on a normal Linux host they match.
@@ -150,6 +155,8 @@ numbers; on a normal Linux host they match.
 | **Event written straight into the ring buffer** | eBPF stacks are only 512 bytes and the event is 296 bytes | — |
 | **Drop instead of block** when the buffer is full | a security agent must never slow the machine down | events can be lost under extreme load (to be measured in Phase 7) |
 | **Safe decoding in userspace** | bytes are length-checked and read field by field instead of cast to a struct | slightly more code |
+| **Filter file opens in the kernel** | `openat` is one of the most frequent syscalls; only sensitive paths leave the kernel. The matcher lives in `agent-common` so it is unit-tested on the host | relative paths (`cd /etc; cat shadow`) are not matched |
+| **Connections in two steps** | at `SYN_SENT` the source port isn't assigned yet; when the handshake ends the code runs in softirq context with the wrong "current" process. So the process is recorded at `SYN_SENT` (map `CONNECTING`) and the event is sent when the socket leaves `SYN_SENT` | one extra map lookup per connection |
 
 `unsafe` in userspace is limited to two library calls (`setrlimit`, tokio `AsyncFd`
 registration), each with a `SAFETY` comment.
@@ -211,7 +218,7 @@ everything (no `cargo xtask` needed).
 
 - [x] **Phase 0:** workspace, toolchain check, smoke-test eBPF program
 - [x] **Phase 1:** process exec events with parent PID, through a ring buffer, as JSON
-- [ ] **Phase 2:** sensitive file opens and outbound TCP connections, filtered in-kernel
+- [x] **Phase 2:** sensitive file opens (filtered in-kernel) and outbound TCP connections
 - [ ] **Phase 3:** enrichment: process tree, user, container ID
 - [ ] **Phase 4:** YAML detection rules with hot reload and property-based tests
 - [ ] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
