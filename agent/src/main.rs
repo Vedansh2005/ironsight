@@ -43,10 +43,11 @@ use crate::{
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
 /// before the first exec event is read.
-const PROGRAMS: [(&str, &str); 5] = [
+const PROGRAMS: [(&str, &str); 6] = [
     ("sched", "sched_process_fork"),
     ("sched", "sched_process_exit"),
     ("sched", "sched_process_exec"),
+    ("syscalls", "sys_exit_openat"),
     ("syscalls", "sys_enter_openat"),
     ("sock", "inet_sock_set_state"),
 ];
@@ -135,6 +136,8 @@ async fn main() -> anyhow::Result<()> {
                     warn!(dropped, "ring buffer full, events dropped");
                 }
                 metrics.ring_backlog.store(backlog, Relaxed);
+                let unreadable: u64 = kernel_stats.get(&stats::OPEN_UNREADABLE, 0)?.iter().sum();
+                metrics.open_unreadable.store(unreadable, Relaxed);
                 metrics.processes.store(pipe.table.len() as u64, Relaxed);
                 metrics.rules.store(pipe.rules.len() as u64, Relaxed);
             }
@@ -240,14 +243,7 @@ fn load_ebpf(kernel_filter: bool) -> anyhow::Result<Ebpf> {
     // Tracepoint layouts change between kernels, so ask this kernel where each field is.
     let offsets = off::FIELDS
         .iter()
-        .enumerate()
-        .map(|(i, (category, event, field))| {
-            match tracepoint_field_offset(category, event, field) {
-                // Optional fields only exist on newer kernels; 0 tells the program "absent".
-                Err(_) if off::OPTIONAL.contains(&i) => Ok(0),
-                result => result,
-            }
-        })
+        .map(|(category, event, field)| tracepoint_field_offset(category, event, field))
         .collect::<anyhow::Result<Vec<u32>>>()?;
     debug!(?offsets, "tracepoint field offsets");
     // The kernel reports PIDs in this namespace, so they match what we read from /proc
@@ -345,8 +341,6 @@ mod tests {
         assert_eq!(field_offset(FORK_6_18, "pid"), None); // no partial match on common_pid/parent_pid
         assert_eq!(field_offset(OPENAT, "filename"), Some(24)); // pointer type "const char *"
         assert_eq!(field_offset(OPENAT, "flags"), Some(32));
-        assert_eq!(field_offset(OPENAT, "__filename_val"), None); // optional: absent before 7.0
-        assert_eq!(field_offset(OPENAT_7_0, "__filename_val"), Some(48));
         assert_eq!(field_offset(OPENAT_7_0, "filename"), Some(24)); // not confused with __filename_val
     }
 

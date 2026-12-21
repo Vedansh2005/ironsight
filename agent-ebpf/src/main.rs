@@ -225,49 +225,95 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     0
 }
 
+/// An openat whose path couldn't be read at syscall entry, retried at exit.
+#[derive(Clone, Copy)]
+struct PendingOpen {
+    filename: u64,
+    flags: u32,
+}
+
+/// Thread (pid_tgid) -> pending openat. Rarely used: see sys_enter_openat.
+#[map]
+static PENDING_OPENS: LruHashMap<u64, PendingOpen> = LruHashMap::with_max_entries(4096, 0);
+
 #[tracepoint]
 pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
-    let (Some(task), Some(path)) = (current(), SCRATCH.get_ptr_mut(0)) else {
+    let Some(task) = current() else {
         return 0;
     };
-    // Linux 7.0+ copies the path into the record (__filename_val). Prefer that copy: reading
-    // the process's memory directly can fail there. Older kernels only have the pointer.
-    // SAFETY: both helpers fail safely on a bad address; `path` is our per-CPU slot.
-    let mut len = 0;
-    let val = offset(off::OPENAT_FILENAME_VAL);
-    if val != 0
-        && let Ok(loc) = unsafe { ctx.read_at::<u32>(val) }
-        && loc >> 16 > 1
-    {
-        let src = unsafe { ctx.as_ptr().cast::<u8>().add((loc & 0xffff) as usize) };
-        len = unsafe { bpf_probe_read_kernel_str(path.cast(), FILENAME_LEN as u32, src.cast()) };
+    // SAFETY: read_at uses bpf_probe_read_kernel, which fails safely.
+    let (Ok(filename), Ok(flags)) = (unsafe {
+        (
+            ctx.read_at::<u64>(offset(off::OPENAT_FILENAME)),
+            ctx.read_at::<u32>(offset(off::OPENAT_FLAGS)),
+        )
+    }) else {
+        return 0;
+    };
+    // The path lives in the process's memory, and eBPF can only read pages that are already
+    // mapped in. If this one isn't yet, retry at syscall exit: by then the kernel has copied
+    // the path itself, which brings the page in.
+    if !check_open(task, filename, flags) {
+        let _ = PENDING_OPENS.insert(
+            bpf_get_current_pid_tgid(),
+            PendingOpen { filename, flags },
+            0,
+        );
     }
+    0
+}
+
+#[tracepoint]
+pub fn sys_exit_openat(_ctx: TracePointContext) -> u32 {
+    let id = bpf_get_current_pid_tgid();
+    // SAFETY: plain copy of a map value. Almost always None: one lookup per openat.
+    let Some(pending) = (unsafe { PENDING_OPENS.get(id) }).copied() else {
+        return 0;
+    };
+    let _ = PENDING_OPENS.remove(id);
+    if let Some(task) = current()
+        && !check_open(task, pending.filename, pending.flags)
+        && let Some(n) = STATS.get_ptr_mut(stats::OPEN_UNREADABLE)
+    {
+        // SAFETY: our own per-CPU slot.
+        unsafe { *n += 1 };
+    }
+    0
+}
+
+/// Reads the opened path, filters it and sends an event if it is sensitive.
+/// Returns false only if the path couldn't be read.
+#[inline(always)]
+fn check_open(task: Task, filename: u64, flags: u32) -> bool {
+    let Some(path) = SCRATCH.get_ptr_mut(0) else {
+        return true;
+    };
+    // SAFETY: fails safely on a bad or not-yet-mapped address; `path` is our per-CPU slot.
+    let len =
+        unsafe { bpf_probe_read_user_str(path.cast(), FILENAME_LEN as u32, filename as *const _) };
     if len <= 0 {
-        let Ok(src) = (unsafe { ctx.read_at::<u64>(offset(off::OPENAT_FILENAME)) }) else {
-            return 0;
-        };
-        len = unsafe { bpf_probe_read_user_str(path.cast(), FILENAME_LEN as u32, src as *const _) };
+        return false;
     }
     // In-kernel filter: most opens are uninteresting, so they never leave the kernel.
     // SAFETY: `path` is valid for FILENAME_LEN bytes; `len` includes the NUL.
     let filter = unsafe { read_volatile(&FILTER_OPENS) } != 0;
-    if len <= 0 || (filter && !is_sensitive_path(unsafe { &*path }, (len - 1) as usize)) {
-        return 0;
+    if filter && !is_sensitive_path(unsafe { &*path }, (len - 1) as usize) {
+        return true;
     }
     let Some(mut entry) = reserve::<OpenEvent>() else {
-        return 0;
+        return true;
     };
     let ev = entry.as_mut_ptr();
     // SAFETY: `ev` is our reserved slot; `path` holds FILENAME_LEN readable bytes.
     unsafe {
         fill_header(addr_of_mut!((*ev).header), EventKind::Open, task);
-        (*ev).flags = ctx.read_at::<u32>(offset(off::OPENAT_FLAGS)).unwrap_or(0);
+        (*ev).flags = flags;
         (*ev)._pad = 0;
         let dst = addr_of_mut!((*ev).filename);
         bpf_probe_read_kernel(dst.cast(), FILENAME_LEN as u32, path.cast());
     }
     submit(entry);
-    0
+    true
 }
 
 #[tracepoint]

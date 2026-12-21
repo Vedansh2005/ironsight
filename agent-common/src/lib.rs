@@ -12,7 +12,9 @@ pub mod stats {
     pub const DROPPED: u32 = 0;
     /// Unread bytes in the ring buffer after this CPU's last submit (max over CPUs).
     pub const BACKLOG: u32 = 1;
-    pub const COUNT: u32 = 2;
+    /// openat paths that couldn't be read even when retried at syscall exit (summed).
+    pub const OPEN_UNREADABLE: u32 = 2;
+    pub const COUNT: u32 = 3;
 }
 
 /// Kernel's TASK_COMM_LEN: process names are cut to 15 chars + NUL.
@@ -129,13 +131,7 @@ pub mod off {
     pub const NET_DADDR: usize = 12;
     pub const NET_SADDR_V6: usize = 13;
     pub const NET_DADDR_V6: usize = 14;
-    /// Linux 7.0+ copies the opened path into the record (`__data_loc char[]`). Optional:
-    /// its offset is 0 on kernels without it (0 is never a real field offset here).
-    pub const OPENAT_FILENAME_VAL: usize = 15;
-    pub const COUNT: usize = 16;
-
-    /// Fields that older kernels don't have; their offset is 0 when missing.
-    pub const OPTIONAL: [usize; 1] = [OPENAT_FILENAME_VAL];
+    pub const COUNT: usize = 15;
 
     /// (category, event, field) for each index above, in the same order.
     pub const FIELDS: [(&str, &str, &str); COUNT] = [
@@ -154,7 +150,6 @@ pub mod off {
         ("sock", "inet_sock_set_state", "daddr"),
         ("sock", "inet_sock_set_state", "saddr_v6"),
         ("sock", "inet_sock_set_state", "daddr_v6"),
-        ("syscalls", "sys_enter_openat", "__filename_val"),
     ];
 }
 

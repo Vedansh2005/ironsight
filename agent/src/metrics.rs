@@ -20,6 +20,7 @@ pub struct Metrics {
     pub dropped: AtomicU64,
     pub ring_backlog: AtomicU64,
     pub ring_capacity: AtomicU64,
+    pub open_unreadable: AtomicU64,
     pub processes: AtomicU64,
     pub rules: AtomicU64,
     pub alerts: Mutex<BTreeMap<(String, Severity), u64>>,
@@ -66,6 +67,11 @@ impl Metrics {
             "Size of the ring buffer.",
         );
         family(
+            "ironsight_open_paths_unreadable_total",
+            "counter",
+            "File opens whose path couldn't be read from the process, even at syscall exit.",
+        );
+        family(
             "ironsight_processes",
             "gauge",
             "Processes in the agent's process table.",
@@ -96,6 +102,10 @@ impl Metrics {
             ("ironsight_events_dropped_total", &self.dropped),
             ("ironsight_ringbuf_backlog_bytes", &self.ring_backlog),
             ("ironsight_ringbuf_capacity_bytes", &self.ring_capacity),
+            (
+                "ironsight_open_paths_unreadable_total",
+                &self.open_unreadable,
+            ),
             ("ironsight_processes", &self.processes),
             ("ironsight_rules_loaded", &self.rules),
         ] {
