@@ -40,11 +40,14 @@ jobs:
         continue-on-error: true
         run: |
           sudo apt-get install -y -qq bpftrace > /dev/null 2>&1 || true
-          sudo timeout 10 bpftrace -e 'tracepoint:syscalls:sys_enter_openat /comm == "cat"/ { printf("ptr=[%s] val=[%s] pid=%d\n", str(args->filename), str(args->__filename_val), pid); }' > bt.txt 2>&1 &
+          sudo timeout -s INT 10 bpftrace -e '
+            tracepoint:syscalls:sys_enter_openat /comm == "cat" || comm == "head"/ { @tracepoint[comm] = count(); }
+            tracepoint:raw_syscalls:sys_enter /args->id == 257 && (comm == "cat" || comm == "head")/ { @raw_syscalls[comm] = count(); }
+            kprobe:do_sys_openat2 /comm == "cat" || comm == "head"/ { @kprobe[comm] = count(); }' > bt.txt 2>&1 &
           sleep 5
-          for i in 1 2 3; do sudo cat /etc/shadow > /dev/null; cat /etc/hostname > /dev/null; done
+          for i in 1 2 3; do sudo cat /etc/shadow > /dev/null; head -c1 /etc/hostname > /dev/null; done
           sleep 6
-          echo "::warning title=bpftrace on $(uname -r)::$(head -20 bt.txt | sed ':a;N;$!ba;s/\n/%0A/g')"
+          echo "::warning title=bpftrace on $(uname -r)::$(head -40 bt.txt | sed ':a;N;$!ba;s/\n/%0A/g')"
 
       # GitHub's runners are full VMs with root, so this loads the real eBPF programs into
       # the runner's kernel, runs the demo attack and checks events, alerts and metrics.
