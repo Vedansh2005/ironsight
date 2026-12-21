@@ -40,24 +40,21 @@ $ sudo ./target/release/ironsight
 ## How it works
 
 ```mermaid
-flowchart LR
-    subgraph user["User space"]
-        P["any program<br/>(calls fork / execve)"]
-        A["ironsight agent<br/>(Rust + tokio)"]
-        O["stdout<br/>JSON lines"]
-    end
-    subgraph kernel["Linux kernel"]
+flowchart TB
+    P["any program (user space)<br/>calls fork() / execve()"]
+    subgraph kernel["Linux kernel: eBPF programs and maps"]
         TF["tracepoint<br/>sched_process_fork"]
-        TE["tracepoint<br/>sched_process_exec"]
         M[("PARENTS<br/>LRU hash map")]
+        TE["tracepoint<br/>sched_process_exec"]
         RB[("EVENTS<br/>ring buffer")]
     end
+    A["ironsight agent (user space, Rust + tokio)<br/>prints one JSON line per event"]
     P -- fork --> TF
     P -- execve --> TE
     TF -- "child → parent" --> M
     M -- "look up parent" --> TE
     TE -- "ExecEvent (296 B)" --> RB
-    RB --> A --> O
+    RB --> A
 ```
 
 1. **Load.** At startup the agent reads this kernel's tracepoint layouts from tracefs, patches
