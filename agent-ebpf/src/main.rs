@@ -1,6 +1,7 @@
 //! Kernel side: tracepoint programs that turn kernel activity into events.
 //! - sched_process_fork: remembers child pid -> parent pid in PARENTS.
 //! - sched_process_exec: every program execution.
+//! - sched_process_exit: process exits, so userspace can forget them.
 //! - sys_enter_openat:   opens of sensitive paths (filtered here, in the kernel).
 //! - inet_sock_set_state: outbound TCP connections.
 #![no_std]
@@ -12,24 +13,37 @@ use core::{
 };
 
 use agent_common::{
-    AF_INET6, COMM_LEN, ConnectEvent, EventKind, ExecEvent, FILENAME_LEN, Header, IPPROTO_TCP,
-    OpenEvent, TCP_ESTABLISHED, TCP_SYN_SENT, is_sensitive_path, off,
+    AF_INET6, COMM_LEN, ConnectEvent, EventKind, ExecEvent, ExitEvent, FILENAME_LEN, Header,
+    IPPROTO_TCP, OpenEvent, TCP_ESTABLISHED, TCP_SYN_SENT, is_sensitive_path, off,
 };
 use aya_ebpf::{
     EbpfContext,
+    bindings::bpf_pidns_info,
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
-        generated::{bpf_probe_read_kernel, bpf_probe_read_kernel_str, bpf_probe_read_user_str},
+        generated::{
+            bpf_get_ns_current_pid_tgid, bpf_probe_read_kernel, bpf_probe_read_kernel_str,
+            bpf_probe_read_user_str,
+        },
     },
     macros::{map, tracepoint},
     maps::{LruHashMap, PerCpuArray, RingBuf},
     programs::TracePointContext,
 };
 
-/// Tracepoint field offsets (indexed by `agent_common::off`), patched in by userspace before
-/// loading because they differ between kernels.
+// Constants patched in by userspace before loading (read with read_volatile so the compiler
+// can't constant-fold the placeholder values).
+/// Tracepoint field offsets, indexed by `agent_common::off`; they differ between kernels.
 #[unsafe(no_mangle)]
 static OFFSETS: [u32; off::COUNT] = [0; off::COUNT];
+/// Device and inode of the agent's PID namespace (`stat /proc/self/ns/pid`).
+#[unsafe(no_mangle)]
+static PIDNS_DEV: u64 = 0;
+#[unsafe(no_mangle)]
+static PIDNS_INO: u64 = 0;
+/// The agent's own PID: its own file reads must not become events about itself.
+#[unsafe(no_mangle)]
+static AGENT_PID: u32 = 0;
 
 /// Kernel -> userspace event stream. shortcut: 256 KiB; Phase 7 sizes it from benchmarks.
 #[map]
@@ -55,20 +69,51 @@ fn offset(i: usize) -> usize {
     unsafe { read_volatile(&OFFSETS[i]) as usize }
 }
 
+/// The current process: its PID in the kernel's global numbering (what tracepoints and
+/// PARENTS use) and in the agent's PID namespace (what `/proc` shows the agent).
+#[derive(Clone, Copy)]
+struct Task {
+    global: u32,
+    pid: u32,
+}
+
+/// `None` if the current process is the agent itself or isn't visible from its namespace.
+#[inline(always)]
+fn current() -> Option<Task> {
+    let mut ns = bpf_pidns_info { pid: 0, tgid: 0 };
+    // SAFETY: the helper writes at most size_of::<bpf_pidns_info>() bytes into `ns`.
+    let ret = unsafe {
+        bpf_get_ns_current_pid_tgid(
+            read_volatile(&PIDNS_DEV),
+            read_volatile(&PIDNS_INO),
+            &mut ns,
+            size_of::<bpf_pidns_info>() as u32,
+        )
+    };
+    // SAFETY: reading our own read-only global.
+    if ret != 0 || ns.tgid == unsafe { read_volatile(&AGENT_PID) } {
+        return None;
+    }
+    let global = (bpf_get_current_pid_tgid() >> 32) as u32;
+    Some(Task {
+        global,
+        pid: ns.tgid,
+    })
+}
+
 /// Fills the process fields of an event from the current task.
 ///
 /// # Safety
 /// `h` must point at writable memory for a `Header`.
 #[inline(always)]
-unsafe fn fill_header(h: *mut Header, kind: EventKind) {
-    let pid = (bpf_get_current_pid_tgid() >> 32) as u32;
+unsafe fn fill_header(h: *mut Header, kind: EventKind, task: Task) {
     // Every field is plain integers/bytes, so writing through the raw pointer never drops anything.
     unsafe {
         (*h).kind = kind as u32;
-        (*h).pid = pid;
+        (*h).pid = task.pid;
         (*h).ts_ns = bpf_ktime_get_ns();
         (*h).uid = bpf_get_current_uid_gid() as u32;
-        (*h).ppid = PARENTS.get(pid).copied().unwrap_or(0);
+        (*h).ppid = PARENTS.get(task.global).copied().unwrap_or(0);
         (*h).comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
     }
 }
@@ -76,16 +121,46 @@ unsafe fn fill_header(h: *mut Header, kind: EventKind) {
 #[tracepoint]
 pub fn sched_process_fork(ctx: TracePointContext) -> u32 {
     // The fork tracepoint runs in the parent, so "current" is the parent process.
-    let parent = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let Some(parent) = current() else {
+        return 0;
+    };
+    // Key: the child's global PID (what the tracepoint reports); value: parent's namespaced PID.
     // SAFETY: read_at uses bpf_probe_read_kernel, which fails safely on a bad address.
     if let Ok(child) = unsafe { ctx.read_at::<u32>(offset(off::FORK_CHILD_PID)) } {
-        let _ = PARENTS.insert(child, parent, 0);
+        let _ = PARENTS.insert(child, parent.pid, 0);
     }
     0
 }
 
 #[tracepoint]
+pub fn sched_process_exit(_ctx: TracePointContext) -> u32 {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let (tid, tgid) = (pid_tgid as u32, (pid_tgid >> 32) as u32);
+    // Threads also pass through fork/exit; only the main thread's exit ends the process.
+    if tid == tgid
+        && let Some(task) = current()
+        && let Some(mut entry) = EVENTS.reserve::<ExitEvent>(0)
+    {
+        // SAFETY: `entry` is our reserved slot.
+        unsafe {
+            fill_header(
+                addr_of_mut!((*entry.as_mut_ptr()).header),
+                EventKind::Exit,
+                task,
+            )
+        };
+        entry.submit(0);
+    }
+    // Forget this task's parent so PARENTS only holds live tasks.
+    let _ = PARENTS.remove(tid);
+    0
+}
+
+#[tracepoint]
 pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
+    let Some(task) = current() else {
+        return 0;
+    };
     // Reserve space directly in the ring buffer: no copy, and the event stays off the stack.
     // None means the buffer is full and this event is dropped.
     let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else {
@@ -94,7 +169,7 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     let ev = entry.as_mut_ptr();
     // SAFETY: `ev` points at our reserved, correctly sized and aligned slot.
     unsafe {
-        fill_header(addr_of_mut!((*ev).header), EventKind::Exec);
+        fill_header(addr_of_mut!((*ev).header), EventKind::Exec, task);
         // `filename` is a __data_loc field: the low 16 bits say where the string starts,
         // counted from the start of the tracepoint record.
         let loc = ctx.read_at::<u32>(offset(off::EXEC_FILENAME)).unwrap_or(0);
@@ -110,7 +185,7 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
 
 #[tracepoint]
 pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
-    let Some(path) = SCRATCH.get_ptr_mut(0) else {
+    let (Some(task), Some(path)) = (current(), SCRATCH.get_ptr_mut(0)) else {
         return 0;
     };
     // SAFETY: the filename is a pointer into the calling process's memory;
@@ -132,7 +207,7 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
     let ev = entry.as_mut_ptr();
     // SAFETY: `ev` is our reserved slot; `path` holds FILENAME_LEN readable bytes.
     unsafe {
-        fill_header(addr_of_mut!((*ev).header), EventKind::Open);
+        fill_header(addr_of_mut!((*ev).header), EventKind::Open, task);
         (*ev).flags = ctx.read_at::<u32>(offset(off::OPENAT_FLAGS)).unwrap_or(0);
         (*ev)._pad = 0;
         let dst = addr_of_mut!((*ev).filename);
@@ -164,10 +239,13 @@ fn on_sock_state(ctx: &TracePointContext) -> Result<(), i32> {
 
     if new == TCP_SYN_SENT {
         // Still inside connect(), in the calling process: remember who it is.
+        let Some(task) = current() else {
+            return Ok(());
+        };
         let mut h = MaybeUninit::<Header>::uninit();
         // SAFETY: fill_header writes every field, so assume_init is sound.
         let h = unsafe {
-            fill_header(h.as_mut_ptr(), EventKind::Connect);
+            fill_header(h.as_mut_ptr(), EventKind::Connect, task);
             h.assume_init()
         };
         CONNECTING.insert(sk, h, 0)?;

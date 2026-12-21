@@ -1,6 +1,7 @@
 mod event;
+mod proc_table;
 
-use std::io::Write;
+use std::{io::Write, os::unix::fs::MetadataExt, time::Duration};
 
 use agent_common::off;
 use anyhow::Context as _;
@@ -11,10 +12,13 @@ use tokio::{
     signal,
 };
 
+use crate::proc_table::ProcessTable;
+
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
 /// before the first exec event is read.
-const PROGRAMS: [(&str, &str); 4] = [
+const PROGRAMS: [(&str, &str); 5] = [
     ("sched", "sched_process_fork"),
+    ("sched", "sched_process_exit"),
     ("sched", "sched_process_exec"),
     ("syscalls", "sys_enter_openat"),
     ("sock", "inet_sock_set_state"),
@@ -42,10 +46,17 @@ async fn main() -> anyhow::Result<()> {
         .map(|(category, event, field)| tracepoint_field_offset(category, event, field))
         .collect::<anyhow::Result<Vec<u32>>>()?;
     debug!("tracepoint field offsets: {offsets:?}");
+    // The kernel reports PIDs in this namespace, so they match what we read from /proc
+    // (differs from global PIDs inside containers and WSL2).
+    let pidns = std::fs::metadata("/proc/self/ns/pid").context("stat /proc/self/ns/pid")?;
+    let agent_pid = std::process::id();
 
     // The eBPF object is compiled by build.rs and embedded in this binary at compile time.
     let mut ebpf = EbpfLoader::new()
         .override_global("OFFSETS", &offsets[..], true)
+        .override_global("PIDNS_DEV", &pidns.dev(), true)
+        .override_global("PIDNS_INO", &pidns.ino(), true)
+        .override_global("AGENT_PID", &agent_pid, true)
         .load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/ironsight"
@@ -61,10 +72,15 @@ async fn main() -> anyhow::Result<()> {
     // SAFETY: tokio needs the fd to stay open and unchanged while registered. The RingBuf owns
     // its fd and the AsyncFd owns the RingBuf, so they are dropped together.
     let mut ring = unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE) }?;
+
+    // Snapshot after attaching: anything started from now on arrives as an event.
+    let mut table = ProcessTable::load();
+    info!("process table loaded: {} processes", table.len());
     info!("ironsight running: events as JSON lines on stdout, Ctrl-C to stop");
 
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
+    let mut sweep = tokio::time::interval(Duration::from_secs(30));
     let mut out = std::io::stdout();
     loop {
         tokio::select! {
@@ -73,11 +89,16 @@ async fn main() -> anyhow::Result<()> {
                 let mut guard = guard?;
                 while let Some(item) = guard.get_inner_mut().next() {
                     if let Some(event) = event::parse(&item) {
+                        let record = table.record(event);
                         // `?` instead of println! so a closed pipe (`| head`) exits cleanly.
-                        writeln!(out, "{}", serde_json::to_string(&event)?)?;
+                        writeln!(out, "{}", serde_json::to_string(&record)?)?;
                     }
                 }
                 guard.clear_ready();
+            }
+            _ = sweep.tick() => {
+                let removed = table.sweep();
+                debug!("process table: {} processes, {removed} swept", table.len());
             }
         }
     }

@@ -15,6 +15,7 @@ pub enum EventKind {
     Exec = 1,
     Open = 2,
     Connect = 3,
+    Exit = 4,
 }
 
 impl EventKind {
@@ -23,6 +24,7 @@ impl EventKind {
             1 => Some(Self::Exec),
             2 => Some(Self::Open),
             3 => Some(Self::Connect),
+            4 => Some(Self::Exit),
             _ => None,
         }
     }
@@ -34,7 +36,7 @@ impl EventKind {
 pub struct Header {
     /// An [`EventKind`] as u32.
     pub kind: u32,
-    /// Process ID (tgid).
+    /// Process ID (tgid), as seen from the agent's PID namespace (so it matches `/proc`).
     pub pid: u32,
     /// Nanoseconds since boot.
     pub ts_ns: u64,
@@ -52,6 +54,13 @@ pub struct ExecEvent {
     pub header: Header,
     /// Path passed to execve, NUL-terminated.
     pub filename: [u8; FILENAME_LEN],
+}
+
+/// A process (not just one of its threads) exited, seen by `sched:sched_process_exit`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExitEvent {
+    pub header: Header,
 }
 
 /// `openat()` of a sensitive path, seen by `syscalls:sys_enter_openat`.

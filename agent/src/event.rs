@@ -1,5 +1,6 @@
-//! Decoding raw ring-buffer bytes into events. Safe parsing instead of pointer casts:
-//! every read is bounds-checked and taken at the field's #[repr(C)] offset.
+//! Event types: what the kernel sends ([`Event`]) and what the agent outputs ([`Record`]).
+//! Decoding is safe parsing instead of pointer casts: every read is bounds-checked and taken
+//! at the field's #[repr(C)] offset.
 
 use std::{
     mem::offset_of,
@@ -7,86 +8,135 @@ use std::{
 };
 
 use agent_common::{
-    AF_INET6, COMM_LEN, ConnectEvent, EventKind, ExecEvent, FILENAME_LEN, Header, OpenEvent,
+    AF_INET6, COMM_LEN, ConnectEvent, EventKind, ExecEvent, ExitEvent, FILENAME_LEN, Header,
+    OpenEvent,
 };
 use serde::Serialize;
 
 // Every event starts with its Header, so the header can be read the same way for all kinds.
 const _: () = assert!(offset_of!(ExecEvent, header) == 0);
+const _: () = assert!(offset_of!(ExitEvent, header) == 0);
 const _: () = assert!(offset_of!(OpenEvent, header) == 0);
 const _: () = assert!(offset_of!(ConnectEvent, header) == 0);
 
-/// The process that caused an event.
-#[derive(Debug, Clone, Serialize)]
-pub struct Proc {
+/// One decoded kernel event: the process that caused it plus kind-specific detail.
+#[derive(Debug, Clone)]
+pub struct Event {
     pub ts_ns: u64,
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
     pub comm: String,
+    pub detail: Detail,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum Event {
+pub enum Detail {
+    /// The executed path becomes `process.exe` in the output.
     Exec {
-        #[serde(flatten)]
-        proc: Proc,
+        #[serde(skip)]
         filename: String,
     },
+    Exit,
     Open {
-        #[serde(flatten)]
-        proc: Proc,
-        path: String,
-        flags: u32,
+        file: FileInfo,
     },
     Connect {
-        #[serde(flatten)]
-        proc: Proc,
-        saddr: IpAddr,
-        sport: u16,
-        daddr: IpAddr,
-        dport: u16,
-        established: bool,
+        net: NetInfo,
     },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileInfo {
+    pub path: String,
+    /// `O_*` flags; 0 is read-only.
+    pub flags: u32,
+    /// Opened for writing (O_WRONLY or O_RDWR).
+    pub write: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetInfo {
+    pub saddr: IpAddr,
+    pub sport: u16,
+    pub daddr: IpAddr,
+    pub dport: u16,
+    /// false: the connection attempt failed.
+    pub established: bool,
+}
+
+/// A process as the agent knows it (from events and `/proc`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub user: Option<String>,
+    /// Process name (kernel `comm`, max 15 chars).
+    pub name: String,
+    pub exe: String,
+    pub cmdline: String,
+    pub container_id: Option<String>,
+}
+
+/// One step up the process tree.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ancestor {
+    pub pid: u32,
+    pub name: String,
+    pub exe: String,
+}
+
+/// An enriched event: what the agent prints, streams and matches rules against.
+#[derive(Debug, Clone, Serialize)]
+pub struct Record {
+    #[serde(flatten)]
+    pub detail: Detail,
+    pub ts_ns: u64,
+    pub process: ProcInfo,
+    /// Parent first, then grandparent, ...
+    pub ancestors: Vec<Ancestor>,
 }
 
 /// Decodes one ring-buffer record; `None` if it is truncated or of an unknown kind.
 pub fn parse(b: &[u8]) -> Option<Event> {
-    let proc = header(b)?;
-    Some(
-        match EventKind::from_u32(u32_at(b, offset_of!(Header, kind))?)? {
-            EventKind::Exec => Event::Exec {
-                proc,
-                filename: cstr(b, offset_of!(ExecEvent, filename), FILENAME_LEN)?,
-            },
-            EventKind::Open => Event::Open {
-                proc,
-                path: cstr(b, offset_of!(OpenEvent, filename), FILENAME_LEN)?,
-                flags: u32_at(b, offset_of!(OpenEvent, flags))?,
-            },
-            EventKind::Connect => {
-                let family = u16_at(b, offset_of!(ConnectEvent, family))?;
-                Event::Connect {
-                    proc,
-                    saddr: ip(family, bytes::<16>(b, offset_of!(ConnectEvent, saddr))?),
+    let detail = match EventKind::from_u32(u32_at(b, offset_of!(Header, kind))?)? {
+        EventKind::Exec => Detail::Exec {
+            filename: cstr(b, offset_of!(ExecEvent, filename), FILENAME_LEN)?,
+        },
+        // An exit is just the header, which is length-checked below.
+        EventKind::Exit => Detail::Exit,
+        EventKind::Open => {
+            let flags = u32_at(b, offset_of!(OpenEvent, flags))?;
+            Detail::Open {
+                file: FileInfo {
+                    path: cstr(b, offset_of!(OpenEvent, filename), FILENAME_LEN)?,
+                    flags,
+                    write: flags & 3 != 0,
+                },
+            }
+        }
+        EventKind::Connect => {
+            let family = u16_at(b, offset_of!(ConnectEvent, family))?;
+            Detail::Connect {
+                net: NetInfo {
+                    saddr: ip(family, bytes(b, offset_of!(ConnectEvent, saddr))?),
                     sport: u16_at(b, offset_of!(ConnectEvent, sport))?,
-                    daddr: ip(family, bytes::<16>(b, offset_of!(ConnectEvent, daddr))?),
+                    daddr: ip(family, bytes(b, offset_of!(ConnectEvent, daddr))?),
                     dport: u16_at(b, offset_of!(ConnectEvent, dport))?,
                     established: bytes::<1>(b, offset_of!(ConnectEvent, established))?[0] != 0,
-                }
+                },
             }
-        },
-    )
-}
-
-fn header(b: &[u8]) -> Option<Proc> {
-    Some(Proc {
+        }
+    };
+    Some(Event {
         ts_ns: u64::from_ne_bytes(bytes(b, offset_of!(Header, ts_ns))?),
         pid: u32_at(b, offset_of!(Header, pid))?,
         ppid: u32_at(b, offset_of!(Header, ppid))?,
         uid: u32_at(b, offset_of!(Header, uid))?,
         comm: cstr(b, offset_of!(Header, comm), COMM_LEN)?,
+        detail,
     })
 }
 
@@ -150,38 +200,39 @@ mod tests {
     fn layout_has_no_hidden_padding() {
         assert_eq!(size_of::<Header>(), 40);
         assert_eq!(size_of::<ExecEvent>(), 296);
+        assert_eq!(size_of::<ExitEvent>(), 40);
         assert_eq!(size_of::<OpenEvent>(), 304);
         assert_eq!(size_of::<ConnectEvent>(), 80);
     }
 
     #[test]
-    fn parses_exec_and_open() {
+    fn parses_exec_exit_and_open() {
         let exec = ExecEvent {
             header: hdr(EventKind::Exec),
             filename: fixed("/usr/bin/cat"),
         };
-        let Some(Event::Exec { proc, filename }) = parse(&raw(&exec)) else {
-            panic!()
+        let ev = parse(&raw(&exec)).unwrap();
+        assert_eq!(
+            (ev.ts_ns, ev.pid, ev.ppid, ev.uid, ev.comm.as_str()),
+            (42, 100, 1, 1000, "cat")
+        );
+        assert!(matches!(ev.detail, Detail::Exec { ref filename } if filename == "/usr/bin/cat"));
+
+        let exit = ExitEvent {
+            header: hdr(EventKind::Exit),
         };
-        assert_eq!(
-            (proc.ts_ns, proc.pid, proc.ppid, proc.uid),
-            (42, 100, 1, 1000)
-        );
-        assert_eq!(
-            (proc.comm.as_str(), filename.as_str()),
-            ("cat", "/usr/bin/cat")
-        );
+        assert!(matches!(parse(&raw(&exit)).unwrap().detail, Detail::Exit));
 
         let open = OpenEvent {
             header: hdr(EventKind::Open),
-            flags: 1,
+            flags: 0o1101, // O_WRONLY|O_CREAT|O_TRUNC
             filename: fixed("/etc/shadow"),
             _pad: 0,
         };
-        let Some(Event::Open { path, flags, .. }) = parse(&raw(&open)) else {
+        let Detail::Open { file } = parse(&raw(&open)).unwrap().detail else {
             panic!()
         };
-        assert_eq!((path.as_str(), flags), ("/etc/shadow", 1));
+        assert_eq!((file.path.as_str(), file.write), ("/etc/shadow", true));
     }
 
     #[test]
@@ -198,28 +249,21 @@ mod tests {
         };
         ev.saddr[..4].copy_from_slice(&[10, 0, 0, 2]);
         ev.daddr[..4].copy_from_slice(&[1, 1, 1, 1]);
-        let Some(Event::Connect {
-            saddr,
-            daddr,
-            dport,
-            established,
-            ..
-        }) = parse(&raw(&ev))
-        else {
+        let Detail::Connect { net } = parse(&raw(&ev)).unwrap().detail else {
             panic!()
         };
         assert_eq!(
-            (saddr.to_string(), daddr.to_string()),
+            (net.saddr.to_string(), net.daddr.to_string()),
             ("10.0.0.2".into(), "1.1.1.1".into())
         );
-        assert_eq!((dport, established), (443, true));
+        assert_eq!((net.dport, net.established), (443, true));
 
-        ev.family = AF_INET6;
+        ev.family = agent_common::AF_INET6;
         ev.daddr = Ipv6Addr::LOCALHOST.octets();
-        let Some(Event::Connect { daddr, .. }) = parse(&raw(&ev)) else {
+        let Detail::Connect { net } = parse(&raw(&ev)).unwrap().detail else {
             panic!()
         };
-        assert_eq!(daddr.to_string(), "::1");
+        assert_eq!(net.daddr.to_string(), "::1");
     }
 
     #[test]
@@ -230,6 +274,7 @@ mod tests {
         };
         let b = raw(&exec);
         assert!(parse(&b[..100]).is_none());
+        assert!(parse(&b[..20]).is_none());
         let mut bad = b.clone();
         bad[0] = 99;
         assert!(parse(&bad).is_none());

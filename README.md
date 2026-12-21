@@ -12,16 +12,16 @@ activity as it happens, and streams it to a Rust agent with very low overhead. I
 spirit to [Falco](https://falco.org/) and [Tetragon](https://tetragon.io/), built from scratch
 to show how such tools work.
 
-> **Status: Phase 2 of 8.** Process executions, opens of sensitive files (filtered inside the
-> kernel) and outbound TCP connections are captured and printed as JSON lines. Enrichment,
-> detection rules and the dashboard are on the [roadmap](#roadmap).
+> **Status: Phase 3 of 8.** Process executions and exits, opens of sensitive files (filtered
+> inside the kernel) and outbound TCP connections are captured, enriched with the process
+> tree, user, command line and container ID, and printed as JSON lines. Detection rules and
+> the dashboard are on the [roadmap](#roadmap).
 
 ```console
 $ sudo ./target/release/ironsight
+[INFO  ironsight] process table loaded: 27 processes
 [INFO  ironsight] ironsight running: events as JSON lines on stdout, Ctrl-C to stop
-{"type":"exec","ts_ns":71543615973,"pid":3597,"ppid":3576,"uid":0,"comm":"ls","filename":"/usr/bin/ls"}
-{"type":"open","ts_ns":30951426161,"pid":1126,"ppid":1103,"uid":0,"comm":"cat","path":"/etc/passwd","flags":0}
-{"type":"connect","ts_ns":31028356972,"pid":1133,"ppid":1103,"uid":0,"comm":"curl","saddr":"172.31.199.188","sport":33302,"daddr":"172.66.147.243","dport":443,"established":true}
+{"type":"open","file":{"path":"/etc/passwd","flags":0,"write":false},"ts_ns":41270062535,"process":{"pid":1175,"ppid":1173,"uid":0,"user":"root","name":"cat","exe":"/usr/bin/cat","cmdline":"cat /etc/passwd","container_id":null},"ancestors":[{"pid":1173,"name":"sh","exe":"/usr/bin/sh"},{"pid":1154,"name":"bash","exe":"/usr/bin/bash"},{"pid":1,"name":"systemd","exe":"/usr/lib/systemd/systemd"}]}
 ```
 
 ---
@@ -122,26 +122,26 @@ RUST_LOG=debug sudo -E ./target/release/ironsight       # also show the detected
 
 ## Event format
 
-Every event has these fields, describing the process that caused it:
+Every event has these fields:
 
 | Field | Meaning |
 |-------|---------|
-| `type` | `exec`, `open` or `connect` |
+| `type` | `exec`, `exit`, `open` or `connect` |
 | `ts_ns` | nanoseconds since boot (`CLOCK_MONOTONIC`) |
-| `pid` / `ppid` | process and parent; `ppid` is `0` if the parent was created before the agent started |
-| `uid` | real user ID |
-| `comm` | process name, max 15 characters (kernel limit) |
+| `process` | `pid`, `ppid`, `uid`, `user`, `name` (max 15 chars), `exe`, `cmdline`, `container_id` (or `null`) |
+| `ancestors` | parent, grandparent, … (up to 8), each `{pid, name, exe}` |
 
 Plus, per type:
 
 | Type | Source | Extra fields |
 |------|--------|--------------|
-| `exec` | `sched:sched_process_exec` | `filename`: path passed to `execve` (max 255 bytes) |
-| `open` | `syscalls:sys_enter_openat`, **filtered in the kernel** to `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/sudoers*` and any path containing `/.ssh/` | `path` (as passed, may be relative), `flags` (`O_*` bits; 0 = read-only) |
-| `connect` | `sock:inet_sock_set_state` (TCP, IPv4 and IPv6) | `saddr`, `sport`, `daddr`, `dport`, `established` (`false` = the attempt failed) |
+| `exec` | `sched:sched_process_exec` | none: the executed path is `process.exe` |
+| `exit` | `sched:sched_process_exit` (main thread only) | none |
+| `open` | `syscalls:sys_enter_openat`, **filtered in the kernel** to `/etc/shadow`, `/etc/gshadow`, `/etc/passwd`, `/etc/sudoers*` and any path containing `/.ssh/` | `file`: `path` (as passed, may be relative), `flags` (`O_*` bits), `write` |
+| `connect` | `sock:inet_sock_set_state` (TCP, IPv4 and IPv6) | `net`: `saddr`, `sport`, `daddr`, `dport`, `established` (`false` = the attempt failed) |
 
-PIDs are **kernel-global**. Inside a PID namespace (containers, WSL2) `ps` shows different
-numbers; on a normal Linux host they match.
+PIDs are reported **as seen from the agent's PID namespace**, so they match `ps` and `/proc`
+wherever the agent runs (host, container, WSL2).
 
 ## Design decisions
 
@@ -157,6 +157,10 @@ numbers; on a normal Linux host they match.
 | **Safe decoding in userspace** | bytes are length-checked and read field by field instead of cast to a struct | slightly more code |
 | **Filter file opens in the kernel** | `openat` is one of the most frequent syscalls; only sensitive paths leave the kernel. The matcher lives in `agent-common` so it is unit-tested on the host | relative paths (`cd /etc; cat shadow`) are not matched |
 | **Connections in two steps** | at `SYN_SENT` the source port isn't assigned yet; when the handshake ends the code runs in softirq context with the wrong "current" process. So the process is recorded at `SYN_SENT` (map `CONNECTING`) and the event is sent when the socket leaves `SYN_SENT` | one extra map lookup per connection |
+| **PIDs translated into the agent's namespace** (`bpf_get_ns_current_pid_tgid`) | kernel tracepoints use global PIDs, but `/proc` inside a container or WSL2 uses namespaced ones; translating in the kernel keeps enrichment correct everywhere | processes outside the agent's namespace are not reported |
+| **Process table from events, `/proc` as fallback** | exec/exit events keep it current with no polling; processes started before the agent are loaded lazily from `/proc` | the command line is read from `/proc` after the exec, so a process that exits within microseconds falls back to its executable path |
+| **Exit events + a 30 s sweep** | exits remove table entries immediately; the sweep removes any whose exit event was dropped, so memory can't grow without bound | — |
+| **Agent ignores itself** (`AGENT_PID`) | its own `/proc` and `/etc/passwd` reads would otherwise become events, and could feed back into more reads | — |
 
 `unsafe` in userspace is limited to two library calls (`setrlimit`, tokio `AsyncFd`
 registration), each with a `SAFETY` comment.
@@ -219,7 +223,7 @@ everything (no `cargo xtask` needed).
 - [x] **Phase 0:** workspace, toolchain check, smoke-test eBPF program
 - [x] **Phase 1:** process exec events with parent PID, through a ring buffer, as JSON
 - [x] **Phase 2:** sensitive file opens (filtered in-kernel) and outbound TCP connections
-- [ ] **Phase 3:** enrichment: process tree, user, container ID
+- [x] **Phase 3:** enrichment: process tree, user, command line, container ID
 - [ ] **Phase 4:** YAML detection rules with hot reload and property-based tests
 - [ ] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
 - [ ] **Phase 6:** React dashboard: live feed, alerts, process tree, events/sec chart
