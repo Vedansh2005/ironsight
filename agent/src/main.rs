@@ -1,18 +1,21 @@
 mod event;
 mod proc_table;
+mod rules;
 
-use std::{io::Write, os::unix::fs::MetadataExt, time::Duration};
+use std::{io::Write, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
 use agent_common::off;
 use anyhow::Context as _;
 use aya::{EbpfLoader, maps::RingBuf, programs::TracePoint};
-use log::{debug, info};
+use log::{debug, error, info, warn};
 use tokio::{
     io::{Interest, unix::AsyncFd},
     signal,
 };
 
-use crate::proc_table::ProcessTable;
+use crate::{proc_table::ProcessTable, rules::RuleSet};
+
+const RULES_PATH: &str = "rules/default.yaml";
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
 /// before the first exec event is read.
@@ -39,6 +42,9 @@ async fn main() -> anyhow::Result<()> {
     if ret != 0 {
         debug!("remove limit on locked memory failed, ret is: {ret}");
     }
+
+    let mut rules = RuleSet::load(Path::new(RULES_PATH))?;
+    info!("loaded {} rules from {RULES_PATH}", rules.len());
 
     // Tracepoint layouts change between kernels, so ask this kernel where each field is.
     let offsets = off::FIELDS
@@ -81,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
+    let mut rules_check = tokio::time::interval(Duration::from_secs(2));
     let mut out = std::io::stdout();
     loop {
         tokio::select! {
@@ -88,14 +95,26 @@ async fn main() -> anyhow::Result<()> {
             guard = ring.readable_mut() => {
                 let mut guard = guard?;
                 while let Some(item) = guard.get_inner_mut().next() {
-                    if let Some(event) = event::parse(&item) {
-                        let record = table.record(event);
-                        // `?` instead of println! so a closed pipe (`| head`) exits cleanly.
-                        writeln!(out, "{}", serde_json::to_string(&record)?)?;
+                    let Some(event) = event::parse(&item) else { continue };
+                    let record = table.record(event);
+                    let alerts = rules.evaluate(&record);
+                    // `?` instead of println! so a closed pipe (`| head`) exits cleanly.
+                    writeln!(out, "{}", serde_json::to_string(&record)?)?;
+                    for alert in alerts {
+                        warn!(
+                            "ALERT [{:?}] {}: {} (pid {})",
+                            alert.severity, alert.rule, alert.event.process.cmdline, alert.event.process.pid
+                        );
+                        writeln!(out, "{}", serde_json::to_string(&alert)?)?;
                     }
                 }
                 guard.clear_ready();
             }
+            _ = rules_check.tick() => match rules.reload_if_changed() {
+                Some(Ok(n)) => info!("reloaded {n} rules from {RULES_PATH}"),
+                Some(Err(e)) => error!("keeping previous rules, reload failed: {e:#}"),
+                None => {}
+            },
             _ = sweep.tick() => {
                 let removed = table.sweep();
                 debug!("process table: {} processes, {removed} swept", table.len());
