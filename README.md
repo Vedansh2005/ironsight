@@ -12,12 +12,13 @@ activity as it happens, and streams it to a Rust agent with very low overhead. I
 spirit to [Falco](https://falco.org/) and [Tetragon](https://tetragon.io/), built from scratch
 to show how such tools work.
 
-> **Status: Phase 5 of 8.** Process executions and exits, opens of sensitive files (filtered
+> **Status: Phase 6 of 8.** Process executions and exits, opens of sensitive files (filtered
 > inside the kernel) and outbound TCP connections are captured, enriched with the process
 > tree, user, command line and container ID, and checked against hot-reloaded YAML
 > [detection rules](#detection-rules). Events and alerts go to JSON lines (stdout and a file),
-> a WebSocket stream and Prometheus [metrics](#outputs). The dashboard is on the
-> [roadmap](#roadmap).
+> a WebSocket stream, Prometheus [metrics](#outputs) and a live [dashboard](#dashboard).
+
+![ironsight dashboard: a reverse-shell alert with its process lineage](docs/dashboard.jpg)
 
 ```console
 $ sudo ./target/release/ironsight
@@ -35,6 +36,7 @@ $ sudo ./target/release/ironsight
 - [Event format](#event-format)
 - [Detection rules](#detection-rules)
 - [Outputs](#outputs)
+- [Dashboard](#dashboard)
 - [Design decisions](#design-decisions)
 - [Project layout](#project-layout)
 - [Development workflow](#development-workflow)
@@ -190,6 +192,10 @@ it to stderr):
 | `exec_from_tmp` | a program run from `/tmp`, `/var/tmp` or `/dev/shm` |
 | `crypto_miner_port` | a connection to a common mining-pool (stratum) port |
 
+Tuning: `shell_spawned_by_web_server` also fires when `npm` (a `node` process) runs a
+package script through `sh`, which is expected on a developer machine. Remove `node` from its
+parent list there; keep it on servers, where node spawning a shell is suspicious.
+
 The matcher has property-based tests ([proptest](https://github.com/proptest-rs/proptest)):
 `not_in` is always the negation of `in`, a rule is exactly the AND of its conditions,
 `ancestors.*` matches iff some ancestor does, and the parser never panics on arbitrary input.
@@ -222,6 +228,27 @@ Options:
 Dropped events and ring-buffer usage are counted by the eBPF programs themselves (in a
 per-CPU `STATS` map), because an event that was dropped never reaches userspace to be counted.
 The listener binds to localhost by default, since the stream exposes process details.
+
+## Dashboard
+
+A React + TypeScript page (no UI framework) served by the agent itself at
+`http://127.0.0.1:9090/`:
+
+- **Alerts** with severity, newest first; selecting one shows its **process lineage**, from
+  the oldest known ancestor down to the process that triggered the rule.
+- **Events per second** for the last minute, per event type.
+- **Live event feed** with type toggles, text search and pause.
+
+```bash
+cd dashboard && npm ci && npm run build && cd ..   # once; the agent serves dashboard/dist
+cargo run --release                                  # then open http://127.0.0.1:9090/
+```
+
+For development, `npm run dev` in `dashboard/` serves the page with hot reload on
+`http://localhost:5173` and proxies `/ws` and `/metrics` to the running agent. The page
+batches incoming messages every 250 ms, so a burst of thousands of events costs a few renders,
+and it reconnects on its own if the agent restarts. Under WSL2, open the page from Windows at
+`http://localhost:9090/`.
 
 ## Design decisions
 
@@ -306,7 +333,7 @@ everything (no `cargo xtask` needed).
 - [x] **Phase 3:** enrichment: process tree, user, command line, container ID
 - [x] **Phase 4:** YAML detection rules with hot reload and property-based tests
 - [x] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
-- [ ] **Phase 6:** React dashboard: live feed, alerts, process tree, events/sec chart
+- [x] **Phase 6:** React dashboard: live feed, alerts, process tree, events/sec chart
 - [ ] **Phase 7:** benchmarks: max events/sec, CPU and memory overhead, in-kernel filtering on vs off
 - [ ] **Phase 8:** config, Docker + Kubernetes DaemonSet, CI, architecture docs, safe demo attack
 

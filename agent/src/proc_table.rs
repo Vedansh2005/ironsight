@@ -65,13 +65,16 @@ impl ProcessTable {
                 self.procs.insert(ev.pid, info.clone());
                 info
             }
-            Detail::Exit => self
-                .procs
-                .remove(&ev.pid)
-                .unwrap_or_else(|| from_event(&ev)),
+            Detail::Exit => match self.procs.remove(&ev.pid) {
+                Some(p) => p,
+                None => self.forked_child(&ev),
+            },
             Detail::Open { .. } | Detail::Connect { .. } => {
                 // Identity can change after exec (setuid, prctl), so trust the event for those.
-                let mut info = self.get(ev.pid).unwrap_or_else(|| from_event(&ev));
+                let mut info = match self.get(ev.pid) {
+                    Some(p) => p,
+                    None => self.forked_child(&ev),
+                };
                 info.uid = ev.uid;
                 info.user = self.user(ev.uid);
                 info.name = ev.comm.clone();
@@ -95,6 +98,25 @@ impl ProcessTable {
         self.procs
             .retain(|pid, _| Path::new(&format!("/proc/{pid}")).exists());
         before - self.procs.len()
+    }
+
+    /// A process that is in neither the table nor /proc was forked without exec and is gone
+    /// already. Until it calls exec, a forked child runs its parent's program, so describe it
+    /// with the parent's exe, command line and container.
+    fn forked_child(&mut self, ev: &Event) -> ProcInfo {
+        let parent = if ev.ppid != 0 {
+            self.get(ev.ppid)
+        } else {
+            None
+        };
+        ProcInfo {
+            pid: ev.pid,
+            ppid: ev.ppid,
+            uid: ev.uid,
+            user: self.user(ev.uid),
+            name: ev.comm.clone(),
+            ..parent.unwrap_or_default()
+        }
     }
 
     /// Table entry, loading it from /proc the first time we see the pid.
@@ -147,17 +169,6 @@ impl ProcessTable {
             cmdline: read_cmdline(pid).unwrap_or_default(),
             container_id: read_container_id(pid),
         })
-    }
-}
-
-/// Best we can do for a process that is gone and was never in the table.
-fn from_event(ev: &Event) -> ProcInfo {
-    ProcInfo {
-        pid: ev.pid,
-        ppid: ev.ppid,
-        uid: ev.uid,
-        name: ev.comm.clone(),
-        ..Default::default()
     }
 }
 
@@ -272,6 +283,23 @@ mod tests {
         let rec = t.record(exit);
         assert_eq!(rec.process.name, "curl");
         assert_eq!(t.len(), 2);
+
+        // A child forked by sh (no exec, already gone) connects out: it runs sh's program.
+        let net = crate::event::NetInfo {
+            saddr: std::net::Ipv4Addr::LOCALHOST.into(),
+            sport: 1,
+            daddr: std::net::Ipv4Addr::LOCALHOST.into(),
+            dport: 9001,
+            established: true,
+        };
+        let connect = Event {
+            detail: Detail::Connect { net },
+            ..exec(BASE + 4, BASE + 2, "sh")
+        };
+        let rec = t.record(connect);
+        assert_eq!(rec.process.exe, "/usr/bin/sh");
+        assert_eq!(rec.ancestors[0].name, "sh");
+        assert_eq!(t.len(), 2, "a gone process is not added to the table");
 
         // None of these pids exist in /proc, so the sweep removes the rest.
         assert_eq!(t.sweep(), 2);

@@ -1,7 +1,7 @@
-//! HTTP server: `/metrics` for Prometheus and `/ws`, a WebSocket that streams every event
-//! and alert as JSON text messages.
+//! HTTP server: `/metrics` for Prometheus, `/ws`, a WebSocket that streams every event
+//! and alert as JSON text messages, and the built dashboard at `/`.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -14,6 +14,7 @@ use axum::{
     routing::get,
 };
 use tokio::{net::TcpListener, sync::broadcast};
+use tower_http::services::ServeDir;
 
 use crate::metrics::Metrics;
 
@@ -24,11 +25,19 @@ pub struct AppState {
     pub stream: broadcast::Sender<Arc<str>>,
 }
 
-pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()> {
-    let app = Router::new()
+/// `dashboard`: directory of the built dashboard (`npm run build`), served at `/` if given.
+pub async fn serve(
+    listener: TcpListener,
+    state: AppState,
+    dashboard: Option<PathBuf>,
+) -> std::io::Result<()> {
+    let mut app = Router::new()
         .route("/metrics", get(metrics))
         .route("/ws", get(ws))
         .with_state(state);
+    if let Some(dir) = dashboard {
+        app = app.fallback_service(ServeDir::new(dir));
+    }
     axum::serve(listener, app).await
 }
 

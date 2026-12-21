@@ -49,9 +49,12 @@ struct Args {
     /// Also append every event and alert as JSON lines to this file.
     #[arg(long)]
     log_file: Option<PathBuf>,
-    /// Address for /metrics (Prometheus) and /ws (live event stream).
+    /// Address for the dashboard (/), /metrics (Prometheus) and /ws (live event stream).
     #[arg(long, default_value = "127.0.0.1:9090")]
     listen: SocketAddr,
+    /// Built dashboard to serve at / (run `npm run build` in dashboard/ first).
+    #[arg(long, default_value = "dashboard/dist")]
+    dashboard_dir: PathBuf,
 }
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
@@ -132,15 +135,23 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listening on {}", args.listen))?;
-    tokio::spawn(server::serve(
-        listener,
-        AppState {
-            metrics: metrics.clone(),
-            stream,
-        },
-    ));
+    let dashboard = args
+        .dashboard_dir
+        .is_dir()
+        .then(|| args.dashboard_dir.clone());
+    if dashboard.is_none() {
+        info!(
+            "no dashboard at {} (build it with `npm run build` in dashboard/)",
+            args.dashboard_dir.display()
+        );
+    }
+    let state = AppState {
+        metrics: metrics.clone(),
+        stream,
+    };
+    tokio::spawn(server::serve(listener, state, dashboard));
     info!(
-        "ironsight running: JSON lines on stdout, metrics at http://{0}/metrics, stream at ws://{0}/ws",
+        "ironsight running: dashboard at http://{0}/, metrics at http://{0}/metrics, stream at ws://{0}/ws",
         args.listen
     );
 
@@ -162,10 +173,9 @@ async fn main() -> anyhow::Result<()> {
                     metrics.events[record.detail.index()].fetch_add(1, Relaxed);
                     out.emit(&record)?;
                     for alert in rules.evaluate(&record) {
-                        warn!(
-                            "ALERT [{}] {}: {} (pid {})",
-                            alert.severity.as_str(), alert.rule, alert.event.process.cmdline, alert.event.process.pid
-                        );
+                        let p = &alert.event.process;
+                        let what = if p.cmdline.is_empty() { &p.name } else { &p.cmdline };
+                        warn!("ALERT [{}] {}: {what} (pid {})", alert.severity.as_str(), alert.rule, p.pid);
                         metrics.alert(&alert.rule, alert.severity);
                         out.emit(&alert)?;
                     }

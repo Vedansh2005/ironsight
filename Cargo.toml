@@ -26,6 +26,7 @@ serde_json = { version = "1", default-features = false }
 serde_yaml_ng = { version = "0.10", default-features = false }
 proptest = { version = "1", default-features = false }
 tokio = { version = "1.53.3", default-features = false }
+tower-http = { version = "0.7", default-features = false }
 which = { version = "6.0.0", default-features = false }
 
 # Keep BTF debug info in the eBPF object so the kernel/loader can relocate it (CO-RE).
