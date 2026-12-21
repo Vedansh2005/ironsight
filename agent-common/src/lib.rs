@@ -12,11 +12,9 @@ pub mod stats {
     pub const DROPPED: u32 = 0;
     /// Unread bytes in the ring buffer after this CPU's last submit (max over CPUs).
     pub const BACKLOG: u32 = 1;
-    /// openat paths that couldn't be read even when retried at syscall exit (summed).
+    /// openat paths that couldn't be read from the calling process (summed).
     pub const OPEN_UNREADABLE: u32 = 2;
-    /// openat paths that couldn't be read at entry and were retried at exit (summed).
-    pub const OPEN_RETRIED: u32 = 3;
-    pub const COUNT: u32 = 4;
+    pub const COUNT: u32 = 3;
 }
 
 /// Kernel's TASK_COMM_LEN: process names are cut to 15 chars + NUL.
@@ -79,7 +77,7 @@ pub struct ExitEvent {
     pub header: Header,
 }
 
-/// `openat()` of a sensitive path, seen by `syscalls:sys_enter_openat`.
+/// `openat()` of a sensitive path, seen by `raw_syscalls:sys_enter`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OpenEvent {
@@ -120,8 +118,9 @@ pub const TCP_SYN_SENT: i32 = 2;
 pub mod off {
     pub const FORK_CHILD_PID: usize = 0;
     pub const EXEC_FILENAME: usize = 1;
-    pub const OPENAT_FILENAME: usize = 2;
-    pub const OPENAT_FLAGS: usize = 3;
+    /// `raw_syscalls:sys_enter`: syscall number, and the six argument registers.
+    pub const SYSCALL_ID: usize = 2;
+    pub const SYSCALL_ARGS: usize = 3;
     pub const NET_SKADDR: usize = 4;
     pub const NET_OLDSTATE: usize = 5;
     pub const NET_NEWSTATE: usize = 6;
@@ -139,8 +138,8 @@ pub mod off {
     pub const FIELDS: [(&str, &str, &str); COUNT] = [
         ("sched", "sched_process_fork", "child_pid"),
         ("sched", "sched_process_exec", "filename"),
-        ("syscalls", "sys_enter_openat", "filename"),
-        ("syscalls", "sys_enter_openat", "flags"),
+        ("raw_syscalls", "sys_enter", "id"),
+        ("raw_syscalls", "sys_enter", "args"),
         ("sock", "inet_sock_set_state", "skaddr"),
         ("sock", "inet_sock_set_state", "oldstate"),
         ("sock", "inet_sock_set_state", "newstate"),

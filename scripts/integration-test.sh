@@ -21,7 +21,6 @@ fail() {
     echo "::error title=Integration test::$*"
     echo "::error title=Agent log (tail)::$(tail_of "$OUT/agent.log" 15)"
     echo "::error title=Demo output (tail)::$(tail_of "$OUT/demo.log" 15)"
-    echo "::error title=sys_enter_openat format::$(sed ':a;N;$!ba;s/\n/%0A/g' /sys/kernel/tracing/events/syscalls/sys_enter_openat/format 2>&1)"
     echo "::error title=Event types seen::$(grep -o '"type":"[a-z]*"' "$OUT/events.jsonl" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
     echo "::error title=Open events (process path flags)::$(python3 -c '
 import json, sys

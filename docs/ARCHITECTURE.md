@@ -8,9 +8,9 @@ that activity into enriched events, alerts, metrics and a live stream.
 flowchart TB
     subgraph kernel["Linux kernel"]
         direction TB
-        TP["tracepoints<br/>sched_process_fork / exec / exit<br/>syscalls:sys_enter_openat / sys_exit_openat<br/>sock:inet_sock_set_state"]
+        TP["tracepoints<br/>sched_process_fork / exec / exit<br/>raw_syscalls:sys_enter (openat)<br/>sock:inet_sock_set_state"]
         PROG["eBPF programs<br/>(agent-ebpf, verified + JIT-compiled)"]
-        MAPS[("maps: PARENTS, CONNECTING,<br/>PENDING_OPENS, SCRATCH, STATS")]
+        MAPS[("maps: PARENTS, CONNECTING,<br/>SCRATCH, STATS")]
         RB[("EVENTS ring buffer<br/>256 KiB")]
         TP --> PROG
         PROG <--> MAPS
@@ -88,7 +88,6 @@ are pinned by tests: exec 296 B, exit 40 B, open 304 B, connect 80 B.
 | `PARENTS` | LRU hash, 65 536 | child global PID → parent PID (namespaced) |
 | `CONNECTING` | LRU hash, 16 384 | socket address → header of the process that called `connect()` |
 | `SCRATCH` | per-CPU array | 256-byte buffer for a path being checked |
-| `PENDING_OPENS` | LRU hash, 4 096 | thread → openat whose path could not be read at entry, retried at exit |
 | `STATS` | per-CPU array | events dropped, ring-buffer backlog, unreadable open paths |
 
 ## Design decisions and trade-offs
@@ -119,16 +118,28 @@ The matcher lives in `agent-common` so the same code runs in the kernel and is u
 the host. Trade-off: matching rules are compiled in (changing them needs a rebuild), and paths
 are matched as passed, so a relative `cat shadow` from `/etc` is missed.
 
-### Reading paths from process memory: retry at syscall exit
-The path passed to `openat` lives in the calling process's memory, and an eBPF program can
-only read pages that are already mapped in (it may not trigger a page fault). On GitHub's
-Linux 7.0 cloud runners this read failed often enough that the CI integration test missed
-`cat /etc/shadow` intermittently, while it never failed on the development machine; `bpftrace`
-showed the same empty reads. So when the read at `sys_enter_openat` fails, the program stores
-the pointer and flags per thread in `PENDING_OPENS`, and `sys_exit_openat` reads the path
-again after the kernel has copied it itself (which maps the page in). The usual case costs
-one map lookup per open at exit. Paths that still can't be read are counted
+### File opens via `raw_syscalls:sys_enter`, not `syscalls:sys_enter_openat`
+The first version used the per-syscall tracepoint `syscalls:sys_enter_openat`. It worked on
+the development kernels (5.15-style and 6.18) but on GitHub's CI runners (Linux 7.0) file-open
+events went missing while exec and connect events from the same processes arrived. Measured
+on the runner with `bpftrace` while `cat` ran three times: `sched_process_exec` 3 hits,
+`syscalls:sys_enter_openat` **0**, `raw_syscalls:sys_enter` (filtered to openat) 93, a kprobe
+on `do_sys_openat2` 93. Syscall tracepoints were reworked around Linux 6.13–7.0 (page-fault
+support, copying user strings into the record), and on that kernel the per-syscall event no
+longer reaches BPF programs.
+
+ironsight now attaches to `raw_syscalls:sys_enter`, a stable tracepoint every kernel fires on
+every syscall, and checks the syscall number first (`SYS_openat` for the build's architecture,
+patched in at load time). This is also how Falco's eBPF probe hooks syscalls. Trade-off: the
+program runs on every syscall, not just openat; the non-openat path is a few instructions
+(see [BENCHMARKS.md](BENCHMARKS.md)). Paths that can't be read from the process are counted
 (`ironsight_open_paths_unreadable_total`) instead of disappearing silently.
+
+How it was found is worth recording too: the CI job logs need an admin sign-in, so the
+integration test reports failures as public GitHub annotations (the failed check, the agent
+log, which opens were seen, the open-related metrics), and the three-way `bpftrace` comparison
+ran as a CI step. An earlier guess (paths not yet paged in, retried at syscall exit) was
+disproved by those counters (zero read failures) and removed.
 
 ### Tracepoints, not kprobes
 Tracepoints are hooks the kernel developers maintain as a stable interface. Kprobes attach to

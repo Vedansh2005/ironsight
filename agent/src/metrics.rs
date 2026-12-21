@@ -21,7 +21,6 @@ pub struct Metrics {
     pub ring_backlog: AtomicU64,
     pub ring_capacity: AtomicU64,
     pub open_unreadable: AtomicU64,
-    pub open_retried: AtomicU64,
     pub processes: AtomicU64,
     pub rules: AtomicU64,
     pub alerts: Mutex<BTreeMap<(String, Severity), u64>>,
@@ -70,12 +69,7 @@ impl Metrics {
         family(
             "ironsight_open_paths_unreadable_total",
             "counter",
-            "File opens whose path couldn't be read from the process, even at syscall exit.",
-        );
-        family(
-            "ironsight_open_path_retries_total",
-            "counter",
-            "File opens whose path couldn't be read at syscall entry and was retried at exit.",
+            "File opens whose path couldn't be read from the calling process.",
         );
         family(
             "ironsight_processes",
@@ -112,7 +106,6 @@ impl Metrics {
                 "ironsight_open_paths_unreadable_total",
                 &self.open_unreadable,
             ),
-            ("ironsight_open_path_retries_total", &self.open_retried),
             ("ironsight_processes", &self.processes),
             ("ironsight_rules_loaded", &self.rules),
         ] {

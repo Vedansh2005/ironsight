@@ -2,7 +2,7 @@
 //! - sched_process_fork: remembers child pid -> parent pid in PARENTS.
 //! - sched_process_exec: every program execution.
 //! - sched_process_exit: process exits, so userspace can forget them.
-//! - sys_enter_openat:   opens of sensitive paths (filtered here, in the kernel).
+//! - sys_enter:          openat of sensitive paths (filtered here, in the kernel).
 //! - inet_sock_set_state: outbound TCP connections.
 #![no_std]
 #![no_main]
@@ -48,6 +48,9 @@ static AGENT_PID: u32 = 0;
 /// 1: drop non-sensitive opens in the kernel. 0: send every open to userspace (for benchmarks).
 #[unsafe(no_mangle)]
 static FILTER_OPENS: u32 = 1;
+/// This architecture's syscall number for openat (257 on x86_64, 56 on arm64).
+#[unsafe(no_mangle)]
+static SYSCALL_OPENAT: u64 = 0;
 
 /// Kernel -> userspace event stream.
 #[map]
@@ -225,58 +228,32 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     0
 }
 
-/// An openat whose path couldn't be read at syscall entry, retried at exit.
-#[derive(Clone, Copy)]
-struct PendingOpen {
-    filename: u64,
-    flags: u32,
-}
-
-/// Thread (pid_tgid) -> pending openat. Rarely used: see sys_enter_openat.
-#[map]
-static PENDING_OPENS: LruHashMap<u64, PendingOpen> = LruHashMap::with_max_entries(4096, 0);
-
+/// Every syscall entry (`raw_syscalls:sys_enter`); only openat is handled.
+///
+/// Why not the per-syscall `syscalls:sys_enter_openat` tracepoint? On Linux 7.0 it stopped
+/// delivering events to BPF programs (measured on GitHub's runners: 0 hits, while this
+/// tracepoint and a kprobe saw all 93 openat calls). This one works on every kernel, at the
+/// cost of running briefly on every syscall, so the syscall number is checked first.
 #[tracepoint]
-pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
+pub fn sys_enter(ctx: TracePointContext) -> u32 {
+    // SAFETY: read_at uses bpf_probe_read_kernel, which fails safely.
+    let id = unsafe { ctx.read_at::<u64>(offset(off::SYSCALL_ID)) }.unwrap_or(u64::MAX);
+    // SAFETY: reading our own read-only global.
+    if id != unsafe { read_volatile(&SYSCALL_OPENAT) } {
+        return 0;
+    }
     let Some(task) = current() else {
         return 0;
     };
-    // SAFETY: read_at uses bpf_probe_read_kernel, which fails safely.
-    let (Ok(filename), Ok(flags)) = (unsafe {
-        (
-            ctx.read_at::<u64>(offset(off::OPENAT_FILENAME)),
-            ctx.read_at::<u32>(offset(off::OPENAT_FLAGS)),
-        )
-    }) else {
+    // openat(dfd, filename, flags, mode): arguments 1 and 2.
+    let args = offset(off::SYSCALL_ARGS);
+    // SAFETY: as above.
+    let (Ok(filename), Ok(flags)) =
+        (unsafe { (ctx.read_at::<u64>(args + 8), ctx.read_at::<u32>(args + 16)) })
+    else {
         return 0;
     };
-    // The path lives in the process's memory, and eBPF can only read pages that are already
-    // mapped in. If this one isn't yet, retry at syscall exit: by then the kernel has copied
-    // the path itself, which brings the page in.
-    if !check_open(task, filename, flags) {
-        let _ = PENDING_OPENS.insert(
-            bpf_get_current_pid_tgid(),
-            PendingOpen { filename, flags },
-            0,
-        );
-        if let Some(n) = STATS.get_ptr_mut(stats::OPEN_RETRIED) {
-            // SAFETY: our own per-CPU slot.
-            unsafe { *n += 1 };
-        }
-    }
-    0
-}
-
-#[tracepoint]
-pub fn sys_exit_openat(_ctx: TracePointContext) -> u32 {
-    let id = bpf_get_current_pid_tgid();
-    // SAFETY: plain copy of a map value. Almost always None: one lookup per openat.
-    let Some(pending) = (unsafe { PENDING_OPENS.get(id) }).copied() else {
-        return 0;
-    };
-    let _ = PENDING_OPENS.remove(id);
-    if let Some(task) = current()
-        && !check_open(task, pending.filename, pending.flags)
+    if !check_open(task, filename, flags)
         && let Some(n) = STATS.get_ptr_mut(stats::OPEN_UNREADABLE)
     {
         // SAFETY: our own per-CPU slot.
@@ -292,7 +269,7 @@ fn check_open(task: Task, filename: u64, flags: u32) -> bool {
     let Some(path) = SCRATCH.get_ptr_mut(0) else {
         return true;
     };
-    // SAFETY: fails safely on a bad or not-yet-mapped address; `path` is our per-CPU slot.
+    // SAFETY: fails safely on a bad or not-mapped-in address; `path` is our per-CPU slot.
     let len =
         unsafe { bpf_probe_read_user_str(path.cast(), FILENAME_LEN as u32, filename as *const _) };
     if len <= 0 {

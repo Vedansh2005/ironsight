@@ -93,8 +93,8 @@ flowchart TB
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains every design decision and trade-off
 (ring buffer vs perf buffer, in-kernel filtering, tracepoints vs kprobes, runtime offsets vs
-CO-RE, two-step connection capture, PID namespaces, batched wakeups, retrying unreadable paths
-at syscall exit, verifier constraints).
+CO-RE, two-step connection capture, PID namespaces, batched wakeups, why file opens use
+`raw_syscalls`, verifier constraints).
 
 ## Events
 
@@ -170,7 +170,7 @@ Tuning note: on a developer machine `shell_spawned_by_web_server` also fires whe
 | `ironsight_events_total{type}`, `ironsight_events_per_second{type}` | events received |
 | `ironsight_events_dropped_total` | events lost **in the kernel** because the ring buffer was full |
 | `ironsight_ringbuf_backlog_bytes`, `ironsight_ringbuf_capacity_bytes` | ring-buffer usage |
-| `ironsight_open_paths_unreadable_total` | file opens whose path couldn't be read from the process, even when retried at syscall exit |
+| `ironsight_open_paths_unreadable_total` | file opens whose path couldn't be read from the calling process |
 | `ironsight_alerts_total{rule,severity}` | alerts raised |
 | `ironsight_processes`, `ironsight_rules_loaded` | process-table size, active rules |
 

@@ -43,12 +43,11 @@ use crate::{
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
 /// before the first exec event is read.
-const PROGRAMS: [(&str, &str); 6] = [
+const PROGRAMS: [(&str, &str); 5] = [
     ("sched", "sched_process_fork"),
     ("sched", "sched_process_exit"),
     ("sched", "sched_process_exec"),
-    ("syscalls", "sys_exit_openat"),
-    ("syscalls", "sys_enter_openat"),
+    ("raw_syscalls", "sys_enter"),
     ("sock", "inet_sock_set_state"),
 ];
 
@@ -138,8 +137,6 @@ async fn main() -> anyhow::Result<()> {
                 metrics.ring_backlog.store(backlog, Relaxed);
                 let unreadable: u64 = kernel_stats.get(&stats::OPEN_UNREADABLE, 0)?.iter().sum();
                 metrics.open_unreadable.store(unreadable, Relaxed);
-                let retried: u64 = kernel_stats.get(&stats::OPEN_RETRIED, 0)?.iter().sum();
-                metrics.open_retried.store(retried, Relaxed);
                 metrics.processes.store(pipe.table.len() as u64, Relaxed);
                 metrics.rules.store(pipe.rules.len() as u64, Relaxed);
             }
@@ -259,6 +256,7 @@ fn load_ebpf(kernel_filter: bool) -> anyhow::Result<Ebpf> {
         .override_global("PIDNS_INO", &pidns.ino(), true)
         .override_global("AGENT_PID", &std::process::id(), true)
         .override_global("FILTER_OPENS", &u32::from(kernel_filter), true)
+        .override_global("SYSCALL_OPENAT", &(libc::SYS_openat as u64), true)
         .load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/ironsight"
@@ -325,14 +323,11 @@ mod tests {
 \tfield:pid_t parent_pid;\toffset:12;\tsize:4;\tsigned:1;
 \tfield:__data_loc char[] child_comm;\toffset:16;\tsize:4;\tsigned:0;
 \tfield:pid_t child_pid;\toffset:20;\tsize:4;\tsigned:1;";
-    const OPENAT: &str = "\tfield:int __syscall_nr;\toffset:8;\tsize:4;\tsigned:1;
-\tfield:int dfd;\toffset:16;\tsize:8;\tsigned:0;
-\tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;
-\tfield:int flags;\toffset:32;\tsize:8;\tsigned:0;";
-    // Linux 7.0 (GitHub's runners): the kernel also copies the path into the record.
+    const RAW_SYSCALLS: &str = "\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
+\tfield:long id;\toffset:8;\tsize:8;\tsigned:1;
+\tfield:unsigned long args[6];\toffset:16;\tsize:48;\tsigned:0;";
+    // Linux 7.0: the kernel copies the path into the record next to the pointer.
     const OPENAT_7_0: &str = "\tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;
-\tfield:int flags;\toffset:32;\tsize:8;\tsigned:0;
-\tfield:umode_t mode;\toffset:40;\tsize:8;\tsigned:0;
 \tfield:__data_loc char[] __filename_val;\toffset:48;\tsize:4;\tsigned:0;";
 
     #[test]
@@ -341,9 +336,9 @@ mod tests {
         assert_eq!(field_offset(FORK_6_18, "child_pid"), Some(20));
         assert_eq!(field_offset(FORK_5_15, "parent_comm"), Some(8));
         assert_eq!(field_offset(FORK_6_18, "pid"), None); // no partial match on common_pid/parent_pid
-        assert_eq!(field_offset(OPENAT, "filename"), Some(24)); // pointer type "const char *"
-        assert_eq!(field_offset(OPENAT, "flags"), Some(32));
-        assert_eq!(field_offset(OPENAT_7_0, "filename"), Some(24)); // not confused with __filename_val
+        assert_eq!(field_offset(RAW_SYSCALLS, "id"), Some(8));
+        assert_eq!(field_offset(RAW_SYSCALLS, "args"), Some(16)); // array "args[6]"
+        assert_eq!(field_offset(OPENAT_7_0, "filename"), Some(24)); // pointer; not __filename_val
     }
 
     #[test]
