@@ -11,7 +11,20 @@ BIN=./target/release/ironsight
 PORT=9098
 OUT=$(mktemp -d)
 trap 'kill -INT "$AGENT" 2>/dev/null || true; rm -rf "$OUT"' EXIT
-fail() { echo "FAIL: $*" >&2; echo "--- agent log:" >&2; cat "$OUT/agent.log" >&2; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2
+  echo "--- agent log:" >&2; cat "$OUT/agent.log" >&2
+  echo "--- demo output:" >&2; cat "$OUT/demo.log" >&2 2>/dev/null || true
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    # Annotations show on the run's summary page; %0A is a newline there.
+    tail_of() { tail -n "$2" "$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | sed ':a;N;$!ba;s/\n/%0A/g'; }
+    echo "::error title=Integration test::$*"
+    echo "::error title=Agent log (tail)::$(tail_of "$OUT/agent.log" 15)"
+    echo "::error title=Demo output (tail)::$(tail_of "$OUT/demo.log" 15)"
+    echo "::error title=Event types seen::$(grep -o '"type":"[a-z]*"' "$OUT/events.jsonl" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
+  fi
+  exit 1
+}
 
 "$BIN" --listen "127.0.0.1:$PORT" --log-file "$OUT/events.jsonl" > "$OUT/stdout.jsonl" 2> "$OUT/agent.log" &
 AGENT=$!
@@ -22,7 +35,7 @@ ws=$(curl -s -i --max-time 1 -H "Connection: Upgrade" -H "Upgrade: websocket" \
   "http://127.0.0.1:$PORT/ws" || true)
 grep -q "101 Switching Protocols" <<< "$ws" || fail "WebSocket upgrade failed"
 
-DEMO_PAUSE=0 scripts/demo-attack.sh > "$OUT/demo.log" 2>&1
+DEMO_PAUSE=0 scripts/demo-attack.sh > "$OUT/demo.log" 2>&1 || fail "demo attack script failed"
 sleep 2 # let the agent drain the ring buffer and refresh metrics
 
 metrics=$(curl -sf "http://127.0.0.1:$PORT/metrics")

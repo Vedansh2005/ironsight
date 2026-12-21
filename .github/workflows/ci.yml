@@ -39,7 +39,7 @@ jobs:
       # GitHub's runners are full VMs with root, so this loads the real eBPF programs into
       # the runner's kernel, runs the demo attack and checks events, alerts and metrics.
       - name: Integration test
-        run: sudo scripts/integration-test.sh
+        run: sudo --preserve-env=GITHUB_ACTIONS scripts/integration-test.sh
 
   dashboard:
     name: Dashboard (lint, type-check, build)
