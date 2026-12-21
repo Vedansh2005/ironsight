@@ -28,8 +28,8 @@ against YAML detection rules, and raises alerts. Similar in spirit to
 - **Outputs:** JSON lines (stdout + file), Prometheus metrics, WebSocket stream, and a React
   **dashboard** with each alert's process lineage.
 - **One binary for many kernels:** tracepoint layouts are read from the running kernel at startup.
-- **Measured:** ~9 MB memory, ~0.5 µs per TCP state change and ~0.65 µs per file open in the
-  kernel, up to ~195 000 events/s intake ([benchmarks](docs/BENCHMARKS.md)).
+- **Measured:** ~9 MB memory; in the kernel ~0.13 µs per syscall, ~0.65 µs per file open, ~0.5 µs per
+  TCP state change; up to ~190 000 events/s intake ([benchmarks](docs/BENCHMARKS.md)).
 - **Production basics:** TOML config, structured logs, graceful shutdown, Docker image,
   Kubernetes DaemonSet, CI that loads the real eBPF programs into the runner's kernel.
 
@@ -222,10 +222,10 @@ tables and charts in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 | | |
 |---|---|
 | Agent memory | ~9 MB RSS |
-| Kernel cost per call | file open 0.65 µs (incl. path filter), TCP state change 0.51 µs, exec 6.3 µs |
+| Kernel cost per call | any syscall ~0.13 µs (opens are found via `raw_syscalls`), file open 0.65 µs (incl. path filter), TCP state change 0.51 µs, exec 6.2 µs |
 | In-kernel filtering, open storm | agent CPU 1.6 % vs 11 % of a core without it |
-| In-kernel filtering, process churn | 0 events dropped vs 184 499 without it |
-| Peak intake (no filter, 12 CPUs) | ~195 000 events/s at 24 % of a core |
+| In-kernel filtering, process churn | 0 events dropped vs 208 421 without it |
+| Peak intake (no filter, 12 CPUs) | ~190 000 events/s at ~24 % of a core |
 
 Benchmarking also found that waking the agent for every event made a TCP connection storm
 ~45 % slower; batching ring-buffer wakeups cut the connect hook from 2.6 µs to 0.5 µs per call.

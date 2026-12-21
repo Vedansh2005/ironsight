@@ -18,21 +18,21 @@ which you can run yourself (see [Reproduce](#reproduce)).
 
 | Workload | Agent | Workload ops/s | Agent CPU (% of 1 core) | Agent RSS (MB) | Events/s received | Dropped |
 |---|---|---:|---:|---:|---:|---:|
-| exec (process churn) | none | 1 295 | | | | |
-| exec (process churn) | in-kernel filter | 945 | 10.4 | 8.9 | 2 407 | **0** |
-| exec (process churn) | `--no-kernel-filter` | 1 404 | 19.6 | 9.6 | 32 223 | **184 499** |
-| open (file opens) | none | 80 626 | | | | |
-| open (file opens) | in-kernel filter | 92 211 | **1.6** | 8.8 | 3 | 0 |
-| open (file opens) | `--no-kernel-filter` | 91 629 | **11.0** | 8.9 | 130 962 | 0 |
-| connect (TCP churn) | none | 41 493 | | | | |
-| connect (TCP churn) | in-kernel filter | 36 546 | 13.9 | 8.9 | 36 548 | 0 |
-| connect (TCP churn) | `--no-kernel-filter` | 37 344 | 14.7 | 8.8 | 37 383 | 0 |
+| exec (process churn) | none | 1 607 | | | | |
+| exec (process churn) | in-kernel filter | 1 540 | 11.7 | 9.3 | 3 029 | **0** |
+| exec (process churn) | `--no-kernel-filter` | 1 451 | 21.2 | 11.2 | 32 072 | **208 421** |
+| open (file opens) | none | 87 239 | | | | |
+| open (file opens) | in-kernel filter | 75 709 | **1.6** | 9.4 | 3 | 0 |
+| open (file opens) | `--no-kernel-filter` | 89 814 | **11.1** | 9.3 | 128 335 | 0 |
+| connect (TCP churn) | none | 34 672 | | | | |
+| connect (TCP churn) | in-kernel filter | 30 364 | 12.0 | 9.3 | 30 366 | 0 |
+| connect (TCP churn) | `--no-kernel-filter` | 30 795 | 11.9 | 9.3 | 30 833 | 0 |
 
 > **About the "workload ops/s" column:** on this VM identical runs of the same workload vary
-> by 15–30 % (the open baseline even came out *below* both agent runs), so differences in that
-> column are mostly noise, not overhead. The agent-side columns are stable across runs. The
-> overhead estimates below therefore use the kernel's own accounting of time spent in each
-> eBPF program instead.
+> by 15–30 % (in this run the open workload was *faster* without the kernel filter than with
+> it, which is impossible as an effect), so differences in that column are mostly noise, not
+> overhead. The agent-side columns are stable across runs. The overhead estimates below
+> therefore use the kernel's own accounting of time spent in each eBPF program instead.
 
 ### Kernel-side cost per program call
 
@@ -41,22 +41,30 @@ Measured with the kernel's BPF statistics (`sysctl kernel.bpf_stats_enabled=1`, 
 
 | eBPF program | Calls | Average cost per call |
 |---|---:|---:|
-| `sched_process_fork` | 19 955 | 3.9 µs |
-| `sched_process_exit` | 19 952 | 6.1 µs |
-| `sched_process_exec` | 10 229 | 6.3 µs |
-| `sys_enter_openat` (includes the path filter) | 1 829 471 | 0.65 µs |
-| `inet_sock_set_state` | 2 128 491 | 0.51 µs |
+| `sched_process_fork` | 19 706 | 3.5 µs |
+| `sched_process_exit` | 19 702 | 5.5 µs |
+| `sched_process_exec` | 10 102 | 6.2 µs |
+| `sys_enter` (every syscall; openat calls also read and match the path) | 14 166 718 | 0.20 µs |
+| `inet_sock_set_state` | 1 751 048 | 0.51 µs |
+
+`sys_enter` is attached to `raw_syscalls:sys_enter`, so it runs on **every** syscall, not just
+openat ([why](ARCHITECTURE.md#file-opens-via-raw_syscallssys_enter-not-syscallssys_enter_openat)).
+Splitting its 0.20 µs average using the earlier per-openat measurement (~0.65 µs for reading
+and matching the path, ~1.8 M opens): the check on every other syscall costs roughly
+**0.13 µs** (it reads the syscall number and returns). That is the price of portability to
+Linux 7.0, where the cheaper per-syscall tracepoint stopped working.
 
 What that means per operation:
 
 | Operation | Kernel time added | At the measured rate |
 |---|---|---|
-| process start (fork + exec + exit) | ~16 µs | ~1 300 processes/s → ~2 % of one CPU |
+| any syscall (not openat) | ~0.13 µs | e.g. 1 M syscalls/s → ~13 % of one CPU, spread over all CPUs |
+| process start (fork + exec + exit) | ~15 µs | ~1 500 processes/s → ~2 % of one CPU |
 | file open | ~0.65 µs | ~85 000 opens/s → ~5.5 % of one CPU, spread over 4 CPUs |
-| TCP connection (~6 state changes across both ends) | ~3 µs | ~40 000 connections/s → ~12 % of one CPU, spread over the clients' CPUs |
+| TCP connection (~6 state changes across both ends) | ~3 µs | ~35 000 connections/s → ~11 % of one CPU, spread over the clients' CPUs |
 
 For comparison, the userspace agent processes each event that reaches it in roughly 1–4 µs
-(e.g. 14 % of a core for ~37 000 connect events/s, including enrichment, rule matching and
+(e.g. 12 % of a core for ~30 000 connect events/s, including enrichment, rule matching and
 JSON output). Memory stays at about **9 MB** in every scenario.
 
 ### In-kernel filtering: on vs off
@@ -69,27 +77,27 @@ xychart-beta
     title "Agent CPU during the open storm (% of one core)"
     x-axis ["in-kernel filter", "no kernel filter"]
     y-axis "CPU %" 0 --> 12
-    bar [1.6, 11.0]
+    bar [1.6, 11.1]
 ```
 
 ```mermaid
 xychart-beta
     title "Events dropped during process churn (10 s x 3 runs)"
     x-axis ["in-kernel filter", "no kernel filter"]
-    y-axis "dropped events" 0 --> 200000
-    bar [0, 184499]
+    y-axis "dropped events" 0 --> 220000
+    bar [0, 208421]
 ```
 
-- **Open storm:** 3 events/s cross into userspace instead of 131 000; agent CPU drops ~7×.
+- **Open storm:** 3 events/s cross into userspace instead of 128 000; agent CPU drops ~7×.
 - **Process churn:** every new process opens its shared libraries. Without the filter those
   opens arrive in bursts from many CPUs at once and overflow the 256 KiB ring buffer:
-  184 499 events lost, including real exec events. With the filter, nothing is lost.
+  208 421 events lost, including real exec events. With the filter, nothing is lost.
 
 ### Peak intake
 
 With no kernel filter and `stress-ng --open` on all 12 CPUs, the agent took in
-**194 530 events/s** at 24 % of one core and 8 MB, while 139 566 more were dropped because the
-ring buffer was full. That is the agent's ceiling on this machine. With the default filter,
+**~186 000–195 000 events/s** (two runs) at ~24 % of one core and 9 MB, while ~100 000+ more
+were dropped because the ring buffer was full. That is the agent's ceiling on this machine. With the default filter,
 the same load sends almost nothing to userspace.
 
 ## What benchmarking changed: batched wakeups
@@ -106,7 +114,7 @@ a context switch in the agent. Fix: submit with `BPF_RB_NO_WAKEUP`, force a wake
 | | Before | After |
 |---|---:|---:|
 | `inet_sock_set_state` cost per call | 2 644 ns | **511 ns** |
-| TCP churn: agent CPU | 58.2 % | **13.9 %** |
+| TCP churn: agent CPU | 58.2 % | **12–14 %** |
 | TCP churn: workload slowdown | ~45 % | **~10–12 %** |
 | Open storm, no kernel filter: agent CPU | 54.1 % (97 557 events/s) | **11.0 %** (130 962 events/s) |
 | Peak intake | 167 149 events/s at 37 % CPU | **194 530 events/s at 24 % CPU** |
