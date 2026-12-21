@@ -1,21 +1,58 @@
 mod event;
+mod metrics;
+mod output;
 mod proc_table;
 mod rules;
+mod server;
 
-use std::{io::Write, os::unix::fs::MetadataExt, path::Path, time::Duration};
+use std::{
+    net::SocketAddr,
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
+};
 
-use agent_common::off;
+use agent_common::{RINGBUF_BYTES, off, stats};
 use anyhow::Context as _;
-use aya::{EbpfLoader, maps::RingBuf, programs::TracePoint};
+use aya::{
+    EbpfLoader,
+    maps::{PerCpuArray, RingBuf},
+    programs::TracePoint,
+};
+use clap::Parser;
 use log::{debug, error, info, warn};
 use tokio::{
     io::{Interest, unix::AsyncFd},
+    net::TcpListener,
     signal,
+    sync::broadcast,
 };
 
-use crate::{proc_table::ProcessTable, rules::RuleSet};
+use crate::{
+    event::Detail,
+    metrics::Metrics,
+    output::{Clock, Output},
+    proc_table::ProcessTable,
+    rules::RuleSet,
+    server::AppState,
+};
 
-const RULES_PATH: &str = "rules/default.yaml";
+/// eBPF runtime security agent: watches process, file and network activity in the kernel,
+/// enriches it and raises alerts from YAML rules.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Detection rules file (YAML); reloaded automatically when it changes.
+    #[arg(long, default_value = "rules/default.yaml")]
+    rules: PathBuf,
+    /// Also append every event and alert as JSON lines to this file.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+    /// Address for /metrics (Prometheus) and /ws (live event stream).
+    #[arg(long, default_value = "127.0.0.1:9090")]
+    listen: SocketAddr,
+}
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
 /// before the first exec event is read.
@@ -29,6 +66,7 @@ const PROGRAMS: [(&str, &str); 5] = [
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Kernels before 5.11 charge BPF maps against RLIMIT_MEMLOCK, which is tiny by default.
@@ -43,8 +81,8 @@ async fn main() -> anyhow::Result<()> {
         debug!("remove limit on locked memory failed, ret is: {ret}");
     }
 
-    let mut rules = RuleSet::load(Path::new(RULES_PATH))?;
-    info!("loaded {} rules from {RULES_PATH}", rules.len());
+    let mut rules = RuleSet::load(&args.rules)?;
+    info!("loaded {} rules from {}", rules.len(), args.rules.display());
 
     // Tracepoint layouts change between kernels, so ask this kernel where each field is.
     let offsets = off::FIELDS
@@ -74,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
         program.attach(category, name)?;
     }
 
+    let kernel_stats: PerCpuArray<_, u64> =
+        PerCpuArray::try_from(ebpf.take_map("STATS").context("STATS map")?)?;
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map")?)?;
     // SAFETY: tokio needs the fd to stay open and unchanged while registered. The RingBuf owns
     // its fd and the AsyncFd owns the RingBuf, so they are dropped together.
@@ -82,13 +122,34 @@ async fn main() -> anyhow::Result<()> {
     // Snapshot after attaching: anything started from now on arrives as an event.
     let mut table = ProcessTable::load();
     info!("process table loaded: {} processes", table.len());
-    info!("ironsight running: events as JSON lines on stdout, Ctrl-C to stop");
+
+    let metrics = Arc::new(Metrics::default());
+    metrics.ring_capacity.store(RINGBUF_BYTES.into(), Relaxed);
+    let (stream, _) = broadcast::channel(4096);
+    let mut out = Output::new(args.log_file.as_deref(), stream.clone())?;
+    let clock = Clock::new()?;
+
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("listening on {}", args.listen))?;
+    tokio::spawn(server::serve(
+        listener,
+        AppState {
+            metrics: metrics.clone(),
+            stream,
+        },
+    ));
+    info!(
+        "ironsight running: JSON lines on stdout, metrics at http://{0}/metrics, stream at ws://{0}/ws",
+        args.listen
+    );
 
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
-    let mut sweep = tokio::time::interval(Duration::from_secs(30));
+    let mut every_second = tokio::time::interval(Duration::from_secs(1));
     let mut rules_check = tokio::time::interval(Duration::from_secs(2));
-    let mut out = std::io::stdout();
+    let mut sweep = tokio::time::interval(Duration::from_secs(30));
+    let mut last_counts = [0u64; 4];
     loop {
         tokio::select! {
             res = &mut ctrl_c => { res?; break; }
@@ -96,22 +157,39 @@ async fn main() -> anyhow::Result<()> {
                 let mut guard = guard?;
                 while let Some(item) = guard.get_inner_mut().next() {
                     let Some(event) = event::parse(&item) else { continue };
-                    let record = table.record(event);
-                    let alerts = rules.evaluate(&record);
-                    // `?` instead of println! so a closed pipe (`| head`) exits cleanly.
-                    writeln!(out, "{}", serde_json::to_string(&record)?)?;
-                    for alert in alerts {
+                    let mut record = table.record(event);
+                    record.time = clock.time(record.ts_ns);
+                    metrics.events[record.detail.index()].fetch_add(1, Relaxed);
+                    out.emit(&record)?;
+                    for alert in rules.evaluate(&record) {
                         warn!(
-                            "ALERT [{:?}] {}: {} (pid {})",
-                            alert.severity, alert.rule, alert.event.process.cmdline, alert.event.process.pid
+                            "ALERT [{}] {}: {} (pid {})",
+                            alert.severity.as_str(), alert.rule, alert.event.process.cmdline, alert.event.process.pid
                         );
-                        writeln!(out, "{}", serde_json::to_string(&alert)?)?;
+                        metrics.alert(&alert.rule, alert.severity);
+                        out.emit(&alert)?;
                     }
                 }
                 guard.clear_ready();
+                out.flush()?;
+            }
+            _ = every_second.tick() => {
+                for (i, last) in last_counts.iter_mut().enumerate() {
+                    let now = metrics.events[i].load(Relaxed);
+                    metrics.events_per_sec[i].store(now - *last, Relaxed);
+                    *last = now;
+                }
+                let dropped: u64 = kernel_stats.get(&stats::DROPPED, 0)?.iter().sum();
+                let backlog = kernel_stats.get(&stats::BACKLOG, 0)?.iter().copied().max().unwrap_or(0);
+                if dropped > metrics.dropped.swap(dropped, Relaxed) {
+                    warn!("ring buffer full: {dropped} events dropped so far");
+                }
+                metrics.ring_backlog.store(backlog, Relaxed);
+                metrics.processes.store(table.len() as u64, Relaxed);
+                metrics.rules.store(rules.len() as u64, Relaxed);
             }
             _ = rules_check.tick() => match rules.reload_if_changed() {
-                Some(Ok(n)) => info!("reloaded {n} rules from {RULES_PATH}"),
+                Some(Ok(n)) => info!("reloaded {n} rules from {}", args.rules.display()),
                 Some(Err(e)) => error!("keeping previous rules, reload failed: {e:#}"),
                 None => {}
             },
@@ -121,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    out.flush()?;
     info!("exiting");
     Ok(())
 }
@@ -153,6 +232,9 @@ fn field_offset(format: &str, field: &str) -> Option<u32> {
             .ok()
     })
 }
+
+// Keep Detail::KINDS and the metrics arrays the same length.
+const _: () = assert!(Detail::KINDS.len() == 4);
 
 #[cfg(test)]
 mod tests {

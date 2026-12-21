@@ -81,6 +81,7 @@ impl ProcessTable {
         let ancestors = self.ancestors(process.ppid);
         Record {
             detail: ev.detail,
+            time: String::new(), // filled in by the caller, which owns the clock
             ts_ns: ev.ts_ns,
             process,
             ancestors,

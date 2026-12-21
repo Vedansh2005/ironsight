@@ -1,0 +1,63 @@
+//! HTTP server: `/metrics` for Prometheus and `/ws`, a WebSocket that streams every event
+//! and alert as JSON text messages.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::header::CONTENT_TYPE,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use tokio::{net::TcpListener, sync::broadcast};
+
+use crate::metrics::Metrics;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub metrics: Arc<Metrics>,
+    /// Every JSON line the agent emits.
+    pub stream: broadcast::Sender<Arc<str>>,
+}
+
+pub async fn serve(listener: TcpListener, state: AppState) -> std::io::Result<()> {
+    let app = Router::new()
+        .route("/metrics", get(metrics))
+        .route("/ws", get(ws))
+        .with_state(state);
+    axum::serve(listener, app).await
+}
+
+async fn metrics(State(s): State<AppState>) -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/plain; version=0.0.4")],
+        s.metrics.render(),
+    )
+}
+
+async fn ws(upgrade: WebSocketUpgrade, State(s): State<AppState>) -> Response {
+    let rx = s.stream.subscribe();
+    upgrade.on_upgrade(move |socket| stream(socket, rx))
+}
+
+async fn stream(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<str>>) {
+    loop {
+        let line = match rx.recv().await {
+            Ok(line) => line,
+            // A slow client misses events instead of slowing the agent down.
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if socket
+            .send(Message::Text(line.to_string().into()))
+            .await
+            .is_err()
+        {
+            return; // client went away
+        }
+    }
+}

@@ -47,6 +47,20 @@ pub enum Detail {
     },
 }
 
+impl Detail {
+    /// Event type names, in the order of [`Detail::index`].
+    pub const KINDS: [&'static str; 4] = ["exec", "exit", "open", "connect"];
+
+    pub fn index(&self) -> usize {
+        match self {
+            Self::Exec { .. } => 0,
+            Self::Exit => 1,
+            Self::Open { .. } => 2,
+            Self::Connect { .. } => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileInfo {
     pub path: String,
@@ -93,6 +107,9 @@ pub struct Ancestor {
 pub struct Record {
     #[serde(flatten)]
     pub detail: Detail,
+    /// Wall-clock time of the event (UTC, RFC 3339).
+    pub time: String,
+    /// Nanoseconds since boot: precise ordering between events.
     pub ts_ns: u64,
     pub process: ProcInfo,
     /// Parent first, then grandparent, ...

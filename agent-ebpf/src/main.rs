@@ -14,20 +14,21 @@ use core::{
 
 use agent_common::{
     AF_INET6, COMM_LEN, ConnectEvent, EventKind, ExecEvent, ExitEvent, FILENAME_LEN, Header,
-    IPPROTO_TCP, OpenEvent, TCP_ESTABLISHED, TCP_SYN_SENT, is_sensitive_path, off,
+    IPPROTO_TCP, OpenEvent, RINGBUF_BYTES, TCP_ESTABLISHED, TCP_SYN_SENT, is_sensitive_path, off,
+    stats,
 };
 use aya_ebpf::{
     EbpfContext,
-    bindings::bpf_pidns_info,
+    bindings::{BPF_RB_AVAIL_DATA, bpf_pidns_info},
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
         generated::{
-            bpf_get_ns_current_pid_tgid, bpf_probe_read_kernel, bpf_probe_read_kernel_str,
-            bpf_probe_read_user_str,
+            bpf_get_ns_current_pid_tgid, bpf_ktime_get_boot_ns, bpf_probe_read_kernel,
+            bpf_probe_read_kernel_str, bpf_probe_read_user_str,
         },
     },
     macros::{map, tracepoint},
-    maps::{LruHashMap, PerCpuArray, RingBuf},
+    maps::{LruHashMap, PerCpuArray, RingBuf, ring_buf::RingBufEntry},
     programs::TracePointContext,
 };
 
@@ -45,9 +46,14 @@ static PIDNS_INO: u64 = 0;
 #[unsafe(no_mangle)]
 static AGENT_PID: u32 = 0;
 
-/// Kernel -> userspace event stream. shortcut: 256 KiB; Phase 7 sizes it from benchmarks.
+/// Kernel -> userspace event stream.
 #[map]
-static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+static EVENTS: RingBuf = RingBuf::with_byte_size(RINGBUF_BYTES, 0);
+
+/// Counters userspace exports as metrics (slots in `agent_common::stats`). Per-CPU, so
+/// updating them needs no atomics or locks.
+#[map]
+static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(stats::COUNT, 0);
 
 /// child pid -> parent pid. LRU so it can never fill up: the oldest entries are evicted.
 #[map]
@@ -67,6 +73,30 @@ fn offset(i: usize) -> usize {
     // SAFETY: reading our own read-only global. Volatile so the compiler can't constant-fold
     // the placeholder 0 that userspace replaces at load time.
     unsafe { read_volatile(&OFFSETS[i]) as usize }
+}
+
+/// Reserves an event slot directly in the ring buffer (no copy, and the event stays off the
+/// 512-byte stack). `None` means the buffer is full: the event is dropped and counted.
+#[inline(always)]
+fn reserve<T: 'static>() -> Option<RingBufEntry<T>> {
+    let entry = EVENTS.reserve::<T>(0);
+    if entry.is_none()
+        && let Some(n) = STATS.get_ptr_mut(stats::DROPPED)
+    {
+        // SAFETY: our own per-CPU slot; nothing else on this CPU runs concurrently.
+        unsafe { *n += 1 };
+    }
+    entry
+}
+
+/// Sends a filled event and records how much data is waiting for userspace.
+#[inline(always)]
+fn submit<T>(entry: RingBufEntry<T>) {
+    entry.submit(0);
+    if let Some(b) = STATS.get_ptr_mut(stats::BACKLOG) {
+        // SAFETY: our own per-CPU slot.
+        unsafe { *b = EVENTS.query(BPF_RB_AVAIL_DATA as u64) };
+    }
 }
 
 /// The current process: its PID in the kernel's global numbering (what tracepoints and
@@ -111,7 +141,7 @@ unsafe fn fill_header(h: *mut Header, kind: EventKind, task: Task) {
     unsafe {
         (*h).kind = kind as u32;
         (*h).pid = task.pid;
-        (*h).ts_ns = bpf_ktime_get_ns();
+        (*h).ts_ns = bpf_ktime_get_boot_ns();
         (*h).uid = bpf_get_current_uid_gid() as u32;
         (*h).ppid = PARENTS.get(task.global).copied().unwrap_or(0);
         (*h).comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
@@ -139,7 +169,7 @@ pub fn sched_process_exit(_ctx: TracePointContext) -> u32 {
     // Threads also pass through fork/exit; only the main thread's exit ends the process.
     if tid == tgid
         && let Some(task) = current()
-        && let Some(mut entry) = EVENTS.reserve::<ExitEvent>(0)
+        && let Some(mut entry) = reserve::<ExitEvent>()
     {
         // SAFETY: `entry` is our reserved slot.
         unsafe {
@@ -149,7 +179,7 @@ pub fn sched_process_exit(_ctx: TracePointContext) -> u32 {
                 task,
             )
         };
-        entry.submit(0);
+        submit(entry);
     }
     // Forget this task's parent so PARENTS only holds live tasks.
     let _ = PARENTS.remove(tid);
@@ -161,9 +191,7 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     let Some(task) = current() else {
         return 0;
     };
-    // Reserve space directly in the ring buffer: no copy, and the event stays off the stack.
-    // None means the buffer is full and this event is dropped.
-    let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else {
+    let Some(mut entry) = reserve::<ExecEvent>() else {
         return 0;
     };
     let ev = entry.as_mut_ptr();
@@ -179,7 +207,7 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
             (*ev).filename[0] = 0;
         }
     }
-    entry.submit(0);
+    submit(entry);
     0
 }
 
@@ -201,7 +229,7 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
     if len <= 0 || !is_sensitive_path(unsafe { &*path }, (len - 1) as usize) {
         return 0;
     }
-    let Some(mut entry) = EVENTS.reserve::<OpenEvent>(0) else {
+    let Some(mut entry) = reserve::<OpenEvent>() else {
         return 0;
     };
     let ev = entry.as_mut_ptr();
@@ -213,7 +241,7 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
         let dst = addr_of_mut!((*ev).filename);
         bpf_probe_read_kernel(dst.cast(), FILENAME_LEN as u32, path.cast());
     }
-    entry.submit(0);
+    submit(entry);
     0
 }
 
@@ -275,7 +303,7 @@ fn on_sock_state(ctx: &TracePointContext) -> Result<(), i32> {
         }
     }
 
-    let Some(mut entry) = EVENTS.reserve::<ConnectEvent>(0) else {
+    let Some(mut entry) = reserve::<ConnectEvent>() else {
         return Ok(());
     };
     entry.write(ConnectEvent {
@@ -288,7 +316,7 @@ fn on_sock_state(ctx: &TracePointContext) -> Result<(), i32> {
         saddr,
         daddr,
     });
-    entry.submit(0);
+    submit(entry);
     Ok(())
 }
 

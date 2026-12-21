@@ -31,6 +31,17 @@ pub enum Severity {
     Critical,
 }
 
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventType {
@@ -302,6 +313,7 @@ mod tests {
     fn record(name: &str, ancestors: &[&str], detail: Detail) -> Record {
         Record {
             detail,
+            time: String::new(),
             ts_ns: 0,
             process: ProcInfo {
                 name: name.into(),

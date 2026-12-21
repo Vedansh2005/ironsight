@@ -12,11 +12,12 @@ activity as it happens, and streams it to a Rust agent with very low overhead. I
 spirit to [Falco](https://falco.org/) and [Tetragon](https://tetragon.io/), built from scratch
 to show how such tools work.
 
-> **Status: Phase 4 of 8.** Process executions and exits, opens of sensitive files (filtered
+> **Status: Phase 5 of 8.** Process executions and exits, opens of sensitive files (filtered
 > inside the kernel) and outbound TCP connections are captured, enriched with the process
-> tree, user, command line and container ID, checked against hot-reloaded YAML
-> [detection rules](#detection-rules), and printed as JSON lines. Metrics, streaming and the
-> dashboard are on the [roadmap](#roadmap).
+> tree, user, command line and container ID, and checked against hot-reloaded YAML
+> [detection rules](#detection-rules). Events and alerts go to JSON lines (stdout and a file),
+> a WebSocket stream and Prometheus [metrics](#outputs). The dashboard is on the
+> [roadmap](#roadmap).
 
 ```console
 $ sudo ./target/release/ironsight
@@ -33,6 +34,7 @@ $ sudo ./target/release/ironsight
 - [Quick start](#quick-start)
 - [Event format](#event-format)
 - [Detection rules](#detection-rules)
+- [Outputs](#outputs)
 - [Design decisions](#design-decisions)
 - [Project layout](#project-layout)
 - [Development workflow](#development-workflow)
@@ -129,7 +131,8 @@ Every event has these fields:
 | Field | Meaning |
 |-------|---------|
 | `type` | `exec`, `exit`, `open` or `connect` |
-| `ts_ns` | nanoseconds since boot (`CLOCK_MONOTONIC`) |
+| `time` | wall-clock time of the event (UTC, RFC 3339) |
+| `ts_ns` | nanoseconds since boot (`CLOCK_BOOTTIME`), for precise ordering |
 | `process` | `pid`, `ppid`, `uid`, `user`, `name` (max 15 chars), `exe`, `cmdline`, `container_id` (or `null`) |
 | `ancestors` | parent, grandparent, … (up to 8), each `{pid, name, exe}` |
 
@@ -190,6 +193,35 @@ it to stderr):
 The matcher has property-based tests ([proptest](https://github.com/proptest-rs/proptest)):
 `not_in` is always the negation of `in`, a rule is exactly the AND of its conditions,
 `ancestors.*` matches iff some ancestor does, and the parser never panics on arbitrary input.
+
+## Outputs
+
+```console
+$ sudo ./target/release/ironsight --help
+Options:
+      --rules <RULES>        Detection rules file (YAML); reloaded automatically when it changes [default: rules/default.yaml]
+      --log-file <LOG_FILE>  Also append every event and alert as JSON lines to this file
+      --listen <LISTEN>      Address for /metrics (Prometheus) and /ws (live event stream) [default: 127.0.0.1:9090]
+```
+
+- **JSON lines** on stdout and, with `--log-file`, appended to a file. Each line is an event
+  or an alert (`"type":"alert"`); every event has a wall-clock `time` (UTC, RFC 3339).
+- **WebSocket** `ws://127.0.0.1:9090/ws` streams the same lines live. A slow client skips
+  messages instead of slowing the agent down.
+- **Prometheus** `http://127.0.0.1:9090/metrics`:
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `ironsight_events_total{type}` | counter | events received, per type |
+| `ironsight_events_per_second{type}` | gauge | events in the last second, per type |
+| `ironsight_events_dropped_total` | counter | events lost **in the kernel** because the ring buffer was full |
+| `ironsight_ringbuf_backlog_bytes` / `_capacity_bytes` | gauge | unread data in the ring buffer, and its size |
+| `ironsight_alerts_total{rule,severity}` | counter | alerts raised |
+| `ironsight_processes` / `ironsight_rules_loaded` | gauge | process-table size, active rules |
+
+Dropped events and ring-buffer usage are counted by the eBPF programs themselves (in a
+per-CPU `STATS` map), because an event that was dropped never reaches userspace to be counted.
+The listener binds to localhost by default, since the stream exposes process details.
 
 ## Design decisions
 
@@ -273,7 +305,7 @@ everything (no `cargo xtask` needed).
 - [x] **Phase 2:** sensitive file opens (filtered in-kernel) and outbound TCP connections
 - [x] **Phase 3:** enrichment: process tree, user, command line, container ID
 - [x] **Phase 4:** YAML detection rules with hot reload and property-based tests
-- [ ] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
+- [x] **Phase 5:** JSON-lines log, Prometheus metrics, WebSocket stream
 - [ ] **Phase 6:** React dashboard: live feed, alerts, process tree, events/sec chart
 - [ ] **Phase 7:** benchmarks: max events/sec, CPU and memory overhead, in-kernel filtering on vs off
 - [ ] **Phase 8:** config, Docker + Kubernetes DaemonSet, CI, architecture docs, safe demo attack

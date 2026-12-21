@@ -3,6 +3,18 @@
 //! agree on the exact byte layout of what goes through the ring buffer.
 #![cfg_attr(not(test), no_std)]
 
+/// Size of the EVENTS ring buffer. shortcut: fixed; Phase 7 sizes it from benchmarks.
+pub const RINGBUF_BYTES: u32 = 256 * 1024;
+
+/// Slots of the per-CPU STATS map the kernel side updates.
+pub mod stats {
+    /// Events lost because the ring buffer was full (summed over CPUs).
+    pub const DROPPED: u32 = 0;
+    /// Unread bytes in the ring buffer after this CPU's last submit (max over CPUs).
+    pub const BACKLOG: u32 = 1;
+    pub const COUNT: u32 = 2;
+}
+
 /// Kernel's TASK_COMM_LEN: process names are cut to 15 chars + NUL.
 pub const COMM_LEN: usize = 16;
 /// shortcut: paths longer than 255 bytes are truncated; raise if real paths get cut.
@@ -38,7 +50,7 @@ pub struct Header {
     pub kind: u32,
     /// Process ID (tgid), as seen from the agent's PID namespace (so it matches `/proc`).
     pub pid: u32,
-    /// Nanoseconds since boot.
+    /// Nanoseconds since boot (CLOCK_BOOTTIME, so it keeps counting during suspend).
     pub ts_ns: u64,
     pub uid: u32,
     /// Parent process ID, or 0 if the parent was forked before the agent started.
