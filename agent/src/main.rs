@@ -138,6 +138,8 @@ async fn main() -> anyhow::Result<()> {
                 metrics.ring_backlog.store(backlog, Relaxed);
                 let unreadable: u64 = kernel_stats.get(&stats::OPEN_UNREADABLE, 0)?.iter().sum();
                 metrics.open_unreadable.store(unreadable, Relaxed);
+                let retried: u64 = kernel_stats.get(&stats::OPEN_RETRIED, 0)?.iter().sum();
+                metrics.open_retried.store(retried, Relaxed);
                 metrics.processes.store(pipe.table.len() as u64, Relaxed);
                 metrics.rules.store(pipe.rules.len() as u64, Relaxed);
             }

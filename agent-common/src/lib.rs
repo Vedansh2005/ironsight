@@ -14,7 +14,9 @@ pub mod stats {
     pub const BACKLOG: u32 = 1;
     /// openat paths that couldn't be read even when retried at syscall exit (summed).
     pub const OPEN_UNREADABLE: u32 = 2;
-    pub const COUNT: u32 = 3;
+    /// openat paths that couldn't be read at entry and were retried at exit (summed).
+    pub const OPEN_RETRIED: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// Kernel's TASK_COMM_LEN: process names are cut to 15 chars + NUL.

@@ -28,7 +28,7 @@ import json, sys
 for l in open(sys.argv[1]):
     e = json.loads(l)
     if e["type"] == "open":
-        print(e["process"]["name"], e["file"]["path"], e["file"]["flags"], end="%0A")' "$OUT/events.jsonl" 2>&1) kernel $(uname -r), $(grep '^ironsight_events_dropped_total' <<< "${metrics:-}")"
+        print(e["process"]["name"], e["file"]["path"], e["file"]["flags"], end="%0A")' "$OUT/events.jsonl" 2>&1) kernel $(uname -r)%0A$(grep -E 'open|dropped' <<< "${metrics:-}" | grep -v '^#' | sed ':a;N;$!ba;s/\n/%0A/g')"
   fi
   exit 1
 }

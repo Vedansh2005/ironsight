@@ -18,7 +18,7 @@ against YAML detection rules, and raises alerts. Similar in spirit to
 
 ## Features
 
-- **Kernel-side capture** with five eBPF programs on stable tracepoints: process exec, exit
+- **Kernel-side capture** with six eBPF programs on stable tracepoints: process exec, exit
   and fork, opens of sensitive files (**filtered inside the kernel**), outbound TCP connections
   (IPv4/IPv6).
 - **Enrichment:** executable, command line, user, container ID and the full ancestor chain for
@@ -72,7 +72,7 @@ an alert on stdout, in the agent's log and on the dashboard.
 flowchart TB
     P["processes<br/>fork, execve, exit, openat, connect"]
     subgraph kernel["Linux kernel: eBPF programs and maps"]
-        TP["5 tracepoint programs<br/>filter + package events"]
+        TP["6 tracepoint programs<br/>filter + package events"]
         M[("PARENTS, CONNECTING,<br/>SCRATCH, STATS maps")]
         RB[("EVENTS<br/>ring buffer")]
     end
@@ -93,7 +93,8 @@ flowchart TB
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains every design decision and trade-off
 (ring buffer vs perf buffer, in-kernel filtering, tracepoints vs kprobes, runtime offsets vs
-CO-RE, two-step connection capture, PID namespaces, batched wakeups, verifier constraints).
+CO-RE, two-step connection capture, PID namespaces, batched wakeups, retrying unreadable paths
+at syscall exit, verifier constraints).
 
 ## Events
 
@@ -169,6 +170,7 @@ Tuning note: on a developer machine `shell_spawned_by_web_server` also fires whe
 | `ironsight_events_total{type}`, `ironsight_events_per_second{type}` | events received |
 | `ironsight_events_dropped_total` | events lost **in the kernel** because the ring buffer was full |
 | `ironsight_ringbuf_backlog_bytes`, `ironsight_ringbuf_capacity_bytes` | ring-buffer usage |
+| `ironsight_open_paths_unreadable_total` | file opens whose path couldn't be read from the process, even when retried at syscall exit |
 | `ironsight_alerts_total{rule,severity}` | alerts raised |
 | `ironsight_processes`, `ironsight_rules_loaded` | process-table size, active rules |
 
@@ -247,7 +249,7 @@ sudo scripts/integration-test.sh
 
 ```
 ironsight/
-├── agent-ebpf/src/main.rs      kernel side: 5 tracepoint programs and their maps
+├── agent-ebpf/src/main.rs      kernel side: 6 tracepoint programs and their maps
 ├── agent-common/src/lib.rs     #[repr(C)] event types and the path filter, shared by both sides
 ├── agent/src/
 │   ├── main.rs                 load + attach, main loop, graceful shutdown

@@ -8,9 +8,9 @@ that activity into enriched events, alerts, metrics and a live stream.
 flowchart TB
     subgraph kernel["Linux kernel"]
         direction TB
-        TP["tracepoints<br/>sched_process_fork / exec / exit<br/>syscalls:sys_enter_openat<br/>sock:inet_sock_set_state"]
+        TP["tracepoints<br/>sched_process_fork / exec / exit<br/>syscalls:sys_enter_openat / sys_exit_openat<br/>sock:inet_sock_set_state"]
         PROG["eBPF programs<br/>(agent-ebpf, verified + JIT-compiled)"]
-        MAPS[("maps: PARENTS, CONNECTING,<br/>SCRATCH, STATS")]
+        MAPS[("maps: PARENTS, CONNECTING,<br/>PENDING_OPENS, SCRATCH, STATS")]
         RB[("EVENTS ring buffer<br/>256 KiB")]
         TP --> PROG
         PROG <--> MAPS
@@ -34,7 +34,7 @@ flowchart TB
 
 | Part | Where | Job |
 |------|-------|-----|
-| eBPF programs | `agent-ebpf/src/main.rs` | five tracepoint programs; filter and package events in the kernel |
+| eBPF programs | `agent-ebpf/src/main.rs` | six tracepoint programs; filter and package events in the kernel |
 | Shared types | `agent-common/src/lib.rs` | `#[repr(C)]` event structs, the `EventKind` enum, offset indexes, the sensitive-path matcher (runs in both halves) |
 | Loader + main loop | `agent/src/main.rs` | patch constants into the eBPF object, attach, read the ring buffer, shut down cleanly |
 | Decoding | `agent/src/event.rs` | bytes → `Event` (safe, bounds-checked); `Record` is the enriched output type |
@@ -88,7 +88,8 @@ are pinned by tests: exec 296 B, exit 40 B, open 304 B, connect 80 B.
 | `PARENTS` | LRU hash, 65 536 | child global PID → parent PID (namespaced) |
 | `CONNECTING` | LRU hash, 16 384 | socket address → header of the process that called `connect()` |
 | `SCRATCH` | per-CPU array | 256-byte buffer for a path being checked |
-| `STATS` | per-CPU array | events dropped, ring-buffer backlog |
+| `PENDING_OPENS` | LRU hash, 4 096 | thread → openat whose path could not be read at entry, retried at exit |
+| `STATS` | per-CPU array | events dropped, ring-buffer backlog, unreadable open paths |
 
 ## Design decisions and trade-offs
 
@@ -117,6 +118,17 @@ paths leave the kernel. [`BENCHMARKS.md`](BENCHMARKS.md) measures this directly 
 The matcher lives in `agent-common` so the same code runs in the kernel and is unit-tested on
 the host. Trade-off: matching rules are compiled in (changing them needs a rebuild), and paths
 are matched as passed, so a relative `cat shadow` from `/etc` is missed.
+
+### Reading paths from process memory: retry at syscall exit
+The path passed to `openat` lives in the calling process's memory, and an eBPF program can
+only read pages that are already mapped in (it may not trigger a page fault). On GitHub's
+Linux 7.0 cloud runners this read failed often enough that the CI integration test missed
+`cat /etc/shadow` intermittently, while it never failed on the development machine; `bpftrace`
+showed the same empty reads. So when the read at `sys_enter_openat` fails, the program stores
+the pointer and flags per thread in `PENDING_OPENS`, and `sys_exit_openat` reads the path
+again after the kernel has copied it itself (which maps the page in). The usual case costs
+one map lookup per open at exit. Paths that still can't be read are counted
+(`ironsight_open_paths_unreadable_total`) instead of disappearing silently.
 
 ### Tracepoints, not kprobes
 Tracepoints are hooks the kernel developers maintain as a stable interface. Kprobes attach to

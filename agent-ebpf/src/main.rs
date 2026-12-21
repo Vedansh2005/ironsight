@@ -259,6 +259,10 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
             PendingOpen { filename, flags },
             0,
         );
+        if let Some(n) = STATS.get_ptr_mut(stats::OPEN_RETRIED) {
+            // SAFETY: our own per-CPU slot.
+            unsafe { *n += 1 };
+        }
     }
     0
 }
