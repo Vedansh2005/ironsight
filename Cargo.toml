@@ -8,7 +8,7 @@ default-members = ["agent", "agent-common"]
 license = "MIT OR Apache-2.0"
 edition = "2024"
 
-# Versions match the official aya-template (CI-tested together).
+# Aya versions match the official aya-template (CI-tested together).
 [workspace.dependencies]
 aya = { version = "0.14.0", default-features = false }
 aya-build = { version = "0.2.0", default-features = false }
@@ -18,18 +18,19 @@ anyhow = { version = "1", default-features = false }
 axum = { version = "0.8", default-features = false }
 cargo_metadata = { version = "0.23.0", default-features = false }
 clap = { version = "4.5.20", default-features = false }
-env_logger = { version = "0.11.5", default-features = false }
 libc = { version = "0.2.159", default-features = false }
-log = { version = "0.4.22", default-features = false }
+proptest = { version = "1", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
 serde_yaml_ng = { version = "0.10", default-features = false }
-proptest = { version = "1", default-features = false }
 tokio = { version = "1.53.3", default-features = false }
+toml = { version = "1", default-features = false }
 tower-http = { version = "0.7", default-features = false }
+tracing = { version = "0.1", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false }
 which = { version = "6.0.0", default-features = false }
 
-# Keep BTF debug info in the eBPF object so the kernel/loader can relocate it (CO-RE).
+# Keep BTF debug info in the eBPF object.
 [profile.release.package.agent-ebpf]
 debug = 2
 codegen-units = 1

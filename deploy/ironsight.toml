@@ -1,0 +1,21 @@
+# ironsight configuration. Every key is optional; command-line flags override these values.
+# This file is the one baked into the container image (see Dockerfile).
+
+# Detection rules (YAML). Reloaded automatically when the file changes.
+rules = "/etc/ironsight/rules/default.yaml"
+
+# Also append every event and alert as JSON lines to this file.
+# log_file = "/var/log/ironsight/events.jsonl"
+
+# Dashboard (/), Prometheus metrics (/metrics) and live stream (/ws). The default is
+# 127.0.0.1:9090; in a container it must listen on all interfaces to be reachable.
+listen = "0.0.0.0:9090"
+
+# Built dashboard served at /.
+dashboard_dir = "/usr/share/ironsight/dashboard"
+
+# Drop uninteresting file opens inside the kernel (recommended).
+kernel_filter = true
+
+# The agent's own log on stderr: "text" or "json".
+log_format = "json"

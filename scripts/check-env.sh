@@ -3,6 +3,8 @@
 # Prints OK/MISSING per item and the exact command to fix anything missing.
 set -u
 fail=0
+# rustup and cargo-installed tools live here; shells opened before installing don't have it yet.
+PATH="$HOME/.cargo/bin:$PATH"
 ok()   { printf '  OK       %s\n' "$1"; }
 miss() { printf '  MISSING  %s\n           fix: %s\n' "$1" "$2"; fail=1; }
 
@@ -47,6 +49,9 @@ fi
 
 command -v bpf-linker >/dev/null && ok "bpf-linker" \
   || miss "bpf-linker" 'sudo apt install -y zstd && curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-$(uname -m)-unknown-linux-musl.tar.zst | tar --zstd -x -C ~/.cargo/bin'
+
+command -v python3 >/dev/null && ok "python3 (demo and test scripts)" \
+  || miss "python3 (demo and test scripts)" "sudo apt install -y python3"
 
 if command -v node >/dev/null && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]; then
   ok "node $(node --version)"

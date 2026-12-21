@@ -1,0 +1,128 @@
+# Runs one ironsight agent on every node. Example only: build and push the image to your own
+# registry first (docker build -t <registry>/ironsight:0.1.0 .) and set it below.
+#
+#   kubectl apply -f deploy/kubernetes/daemonset.yaml
+#   kubectl -n ironsight logs -l app=ironsight -f            # alerts in the agent log
+#   kubectl -n ironsight port-forward ds/ironsight 9090      # dashboard on localhost:9090
+#
+# Rules come from the ConfigMap below; editing it updates the mounted file and the agent
+# hot-reloads it (ConfigMap volume updates take up to about a minute to reach the pod).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ironsight
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ironsight-config
+  namespace: ironsight
+data:
+  ironsight.toml: |
+    rules = "/etc/ironsight/rules/default.yaml"
+    listen = "0.0.0.0:9090"
+    dashboard_dir = "/usr/share/ironsight/dashboard"
+    log_format = "json"
+  # Replace with the contents of rules/default.yaml (or your own rules); this short set is
+  # here so the manifest works on its own.
+  default.yaml: |
+    - name: reverse_shell
+      description: A shell made an outbound network connection.
+      severity: critical
+      event: connect
+      match:
+        - field: process.name
+          in: [sh, bash, dash, zsh, ksh, ash]
+    - name: shell_in_container
+      description: A shell started inside a container.
+      severity: medium
+      event: exec
+      match:
+        - field: process.name
+          in: [sh, bash, dash, zsh, ksh, ash]
+        - field: process.container_id
+          not_in: [""]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ironsight
+  namespace: ironsight
+  labels:
+    app: ironsight
+spec:
+  selector:
+    matchLabels:
+      app: ironsight
+  template:
+    metadata:
+      labels:
+        app: ironsight
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      # See every process on the node (PIDs then match the node's /proc).
+      hostPID: true
+      # Also run on control-plane and tainted nodes.
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: ironsight
+          image: ghcr.io/your-user/ironsight:0.1.0
+          args: ["--config", "/etc/ironsight/config/ironsight.toml"]
+          securityContext:
+            # Loading eBPF programs is privileged (CAP_BPF + CAP_PERFMON on recent kernels,
+            # CAP_SYS_ADMIN on older ones); privileged keeps the example portable.
+            privileged: true
+          ports:
+            - name: http
+              containerPort: 9090
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ironsight/config
+              readOnly: true
+            - name: rules
+              mountPath: /etc/ironsight/rules
+              readOnly: true
+            - name: tracefs
+              mountPath: /sys/kernel/tracing
+              readOnly: true
+            - name: passwd
+              mountPath: /etc/passwd
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: ironsight-config
+            items:
+              - key: ironsight.toml
+                path: ironsight.toml
+        - name: rules
+          configMap:
+            name: ironsight-config
+            items:
+              - key: default.yaml
+                path: default.yaml
+        - name: tracefs
+          hostPath:
+            path: /sys/kernel/tracing
+        - name: passwd
+          hostPath:
+            path: /etc/passwd
+            type: File

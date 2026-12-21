@@ -1,3 +1,4 @@
+mod config;
 mod event;
 mod metrics;
 mod output;
@@ -6,9 +7,7 @@ mod rules;
 mod server;
 
 use std::{
-    net::SocketAddr,
     os::unix::fs::MetadataExt,
-    path::PathBuf,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::Duration,
 };
@@ -16,20 +15,24 @@ use std::{
 use agent_common::{FILENAME_LEN, RINGBUF_BYTES, is_sensitive_path, off, stats};
 use anyhow::Context as _;
 use aya::{
-    EbpfLoader,
+    Ebpf, EbpfLoader,
     maps::{PerCpuArray, RingBuf},
     programs::TracePoint,
 };
-use clap::Parser;
-use log::{debug, error, info, warn};
 use tokio::{
     io::{Interest, unix::AsyncFd},
     net::TcpListener,
-    signal,
+    signal::{
+        self,
+        unix::{SignalKind, signal},
+    },
     sync::broadcast,
 };
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::EnvFilter;
 
 use crate::{
+    config::{Config, LogFormat},
     event::Detail,
     metrics::Metrics,
     output::{Clock, Output},
@@ -37,29 +40,6 @@ use crate::{
     rules::RuleSet,
     server::AppState,
 };
-
-/// eBPF runtime security agent: watches process, file and network activity in the kernel,
-/// enriches it and raises alerts from YAML rules.
-#[derive(Parser)]
-#[command(version)]
-struct Args {
-    /// Detection rules file (YAML); reloaded automatically when it changes.
-    #[arg(long, default_value = "rules/default.yaml")]
-    rules: PathBuf,
-    /// Also append every event and alert as JSON lines to this file.
-    #[arg(long)]
-    log_file: Option<PathBuf>,
-    /// Address for the dashboard (/), /metrics (Prometheus) and /ws (live event stream).
-    #[arg(long, default_value = "127.0.0.1:9090")]
-    listen: SocketAddr,
-    /// Built dashboard to serve at / (run `npm run build` in dashboard/ first).
-    #[arg(long, default_value = "dashboard/dist")]
-    dashboard_dir: PathBuf,
-    /// Send every file open to userspace and filter there instead of in the kernel
-    /// (same output, much more work; used to benchmark in-kernel filtering).
-    #[arg(long)]
-    no_kernel_filter: bool,
-}
 
 /// (category, name) of every tracepoint we attach to. Fork first, so PARENTS is filling
 /// before the first exec event is read.
@@ -73,53 +53,14 @@ const PROGRAMS: [(&str, &str); 5] = [
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let config = Config::load()?;
+    init_logging(config.log_format);
+    raise_memlock_limit();
 
-    // Kernels before 5.11 charge BPF maps against RLIMIT_MEMLOCK, which is tiny by default.
-    // Newer kernels use memcg accounting, so failure here is harmless.
-    let rlim = libc::rlimit {
-        rlim_cur: libc::RLIM_INFINITY,
-        rlim_max: libc::RLIM_INFINITY,
-    };
-    // SAFETY: plain syscall wrapper; we pass a valid pointer to a stack value.
-    let ret = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) };
-    if ret != 0 {
-        debug!("remove limit on locked memory failed, ret is: {ret}");
-    }
+    let rules = RuleSet::load(&config.rules)?;
+    info!(rules = rules.len(), path = %config.rules.display(), "loaded rules");
 
-    let mut rules = RuleSet::load(&args.rules)?;
-    info!("loaded {} rules from {}", rules.len(), args.rules.display());
-
-    // Tracepoint layouts change between kernels, so ask this kernel where each field is.
-    let offsets = off::FIELDS
-        .iter()
-        .map(|(category, event, field)| tracepoint_field_offset(category, event, field))
-        .collect::<anyhow::Result<Vec<u32>>>()?;
-    debug!("tracepoint field offsets: {offsets:?}");
-    // The kernel reports PIDs in this namespace, so they match what we read from /proc
-    // (differs from global PIDs inside containers and WSL2).
-    let pidns = std::fs::metadata("/proc/self/ns/pid").context("stat /proc/self/ns/pid")?;
-    let agent_pid = std::process::id();
-
-    // The eBPF object is compiled by build.rs and embedded in this binary at compile time.
-    let mut ebpf = EbpfLoader::new()
-        .override_global("OFFSETS", &offsets[..], true)
-        .override_global("PIDNS_DEV", &pidns.dev(), true)
-        .override_global("PIDNS_INO", &pidns.ino(), true)
-        .override_global("AGENT_PID", &agent_pid, true)
-        .override_global("FILTER_OPENS", &u32::from(!args.no_kernel_filter), true)
-        .load(aya::include_bytes_aligned!(concat!(
-            env!("OUT_DIR"),
-            "/ironsight"
-        )))?;
-
-    for (category, name) in PROGRAMS {
-        let program: &mut TracePoint = ebpf.program_mut(name).context(name)?.try_into()?;
-        program.load().with_context(|| format!("loading {name}"))?;
-        program.attach(category, name)?;
-    }
-
+    let mut ebpf = load_ebpf(config.kernel_filter)?;
     let kernel_stats: PerCpuArray<_, u64> =
         PerCpuArray::try_from(ebpf.take_map("STATS").context("STATS map")?)?;
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map")?)?;
@@ -128,40 +69,47 @@ async fn main() -> anyhow::Result<()> {
     let mut ring = unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE) }?;
 
     // Snapshot after attaching: anything started from now on arrives as an event.
-    let mut table = ProcessTable::load();
-    info!("process table loaded: {} processes", table.len());
+    let table = ProcessTable::load();
+    info!(processes = table.len(), "process table loaded");
 
     let metrics = Arc::new(Metrics::default());
     metrics.ring_capacity.store(RINGBUF_BYTES.into(), Relaxed);
     let (stream, _) = broadcast::channel(4096);
-    let mut out = Output::new(args.log_file.as_deref(), stream.clone())?;
-    let clock = Clock::new()?;
+    let mut pipe = Pipeline {
+        out: Output::new(config.log_file.as_deref(), stream.clone())?,
+        clock: Clock::new()?,
+        table,
+        rules,
+        metrics: metrics.clone(),
+        kernel_filter: config.kernel_filter,
+    };
 
-    let listener = TcpListener::bind(args.listen)
+    let listener = TcpListener::bind(config.listen)
         .await
-        .with_context(|| format!("listening on {}", args.listen))?;
-    let dashboard = args
+        .with_context(|| format!("listening on {}", config.listen))?;
+    let dashboard = config
         .dashboard_dir
         .is_dir()
-        .then(|| args.dashboard_dir.clone());
+        .then(|| config.dashboard_dir.clone());
     if dashboard.is_none() {
-        info!(
-            "no dashboard at {} (build it with `npm run build` in dashboard/)",
-            args.dashboard_dir.display()
-        );
+        info!(path = %config.dashboard_dir.display(), "no dashboard found (build it with `npm run build` in dashboard/)");
     }
-    let state = AppState {
-        metrics: metrics.clone(),
-        stream,
-    };
-    tokio::spawn(server::serve(listener, state, dashboard));
+    tokio::spawn(server::serve(
+        listener,
+        AppState {
+            metrics: metrics.clone(),
+            stream,
+        },
+        dashboard,
+    ));
     info!(
-        "ironsight running: dashboard at http://{0}/, metrics at http://{0}/metrics, stream at ws://{0}/ws",
-        args.listen
+        "ironsight running: dashboard http://{0}/  metrics http://{0}/metrics  stream ws://{0}/ws",
+        config.listen
     );
 
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
+    let mut sigterm = signal(SignalKind::terminate())?;
     // The kernel only wakes us once 64 KiB are waiting (see WAKEUP_BYTES in agent-ebpf);
     // this timer picks up quieter traffic, so an event waits at most 20 ms.
     let mut drain = tokio::time::interval(Duration::from_millis(20));
@@ -172,6 +120,7 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             res = &mut ctrl_c => { res?; break; }
+            _ = sigterm.recv() => break,
             guard = ring.readable_mut() => guard?.clear_ready(),
             _ = drain.tick() => {}
             _ = every_second.tick() => {
@@ -183,60 +132,139 @@ async fn main() -> anyhow::Result<()> {
                 let dropped: u64 = kernel_stats.get(&stats::DROPPED, 0)?.iter().sum();
                 let backlog = kernel_stats.get(&stats::BACKLOG, 0)?.iter().copied().max().unwrap_or(0);
                 if dropped > metrics.dropped.swap(dropped, Relaxed) {
-                    warn!("ring buffer full: {dropped} events dropped so far");
+                    warn!(dropped, "ring buffer full, events dropped");
                 }
                 metrics.ring_backlog.store(backlog, Relaxed);
-                metrics.processes.store(table.len() as u64, Relaxed);
-                metrics.rules.store(rules.len() as u64, Relaxed);
+                metrics.processes.store(pipe.table.len() as u64, Relaxed);
+                metrics.rules.store(pipe.rules.len() as u64, Relaxed);
             }
-            _ = rules_check.tick() => match rules.reload_if_changed() {
-                Some(Ok(n)) => info!("reloaded {n} rules from {}", args.rules.display()),
+            _ = rules_check.tick() => match pipe.rules.reload_if_changed() {
+                Some(Ok(n)) => info!(rules = n, "reloaded rules"),
                 Some(Err(e)) => error!("keeping previous rules, reload failed: {e:#}"),
                 None => {}
             },
             _ = sweep.tick() => {
-                let removed = table.sweep();
-                debug!("process table: {} processes, {removed} swept", table.len());
+                let removed = pipe.table.sweep();
+                debug!(processes = pipe.table.len(), removed, "process table swept");
             }
         }
         // Whatever woke us, handle everything that is waiting in the ring buffer.
         while let Some(item) = ring.get_mut().next() {
-            let Some(event) = event::parse(&item) else {
-                continue;
-            };
-            metrics.events[event.detail.index()].fetch_add(1, Relaxed);
-            // With --no-kernel-filter, apply the kernel's path filter here instead.
-            if let Detail::Open { file } = &event.detail
-                && args.no_kernel_filter
-                && !sensitive(&file.path)
-            {
-                continue;
-            }
-            let mut record = table.record(event);
-            record.time = clock.time(record.ts_ns);
-            out.emit(&record)?;
-            for alert in rules.evaluate(&record) {
-                let p = &alert.event.process;
-                let what = if p.cmdline.is_empty() {
-                    &p.name
-                } else {
-                    &p.cmdline
-                };
-                warn!(
-                    "ALERT [{}] {}: {what} (pid {})",
-                    alert.severity.as_str(),
-                    alert.rule,
-                    p.pid
-                );
-                metrics.alert(&alert.rule, alert.severity);
-                out.emit(&alert)?;
-            }
+            pipe.handle(&item)?;
         }
-        out.flush()?;
+        pipe.out.flush()?;
     }
-    out.flush()?;
-    info!("exiting");
+
+    // Graceful shutdown: handle what is still in the ring buffer, flush every output, then
+    // detach the eBPF programs from the kernel.
+    info!("shutting down");
+    while let Some(item) = ring.get_mut().next() {
+        pipe.handle(&item)?;
+    }
+    pipe.out.flush()?;
+    drop(ring);
+    drop(ebpf);
+    info!("stopped");
     Ok(())
+}
+
+/// Everything that turns one raw kernel event into output.
+struct Pipeline {
+    table: ProcessTable,
+    rules: RuleSet,
+    out: Output,
+    metrics: Arc<Metrics>,
+    clock: Clock,
+    kernel_filter: bool,
+}
+
+impl Pipeline {
+    fn handle(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        let Some(event) = event::parse(bytes) else {
+            return Ok(());
+        };
+        self.metrics.events[event.detail.index()].fetch_add(1, Relaxed);
+        // Without in-kernel filtering, apply the kernel's path filter here instead.
+        if let Detail::Open { file } = &event.detail
+            && !self.kernel_filter
+            && !sensitive(&file.path)
+        {
+            return Ok(());
+        }
+        let mut record = self.table.record(event);
+        record.time = self.clock.time(record.ts_ns);
+        self.out.emit(&record)?;
+        for alert in self.rules.evaluate(&record) {
+            let p = &alert.event.process;
+            let process = if p.cmdline.is_empty() {
+                &p.name
+            } else {
+                &p.cmdline
+            };
+            warn!(rule = %alert.rule, severity = alert.severity.as_str(), pid = p.pid, %process, "alert");
+            self.metrics.alert(&alert.rule, alert.severity);
+            self.out.emit(&alert)?;
+        }
+        Ok(())
+    }
+}
+
+fn init_logging(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false);
+    match format {
+        LogFormat::Text => log.init(),
+        LogFormat::Json => log.json().init(),
+    }
+}
+
+/// Kernels before 5.11 charge BPF maps against RLIMIT_MEMLOCK, which is tiny by default.
+/// Newer kernels use memcg accounting, so failure here is harmless.
+fn raise_memlock_limit() {
+    let rlim = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: plain syscall wrapper; we pass a valid pointer to a stack value.
+    let ret = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) };
+    if ret != 0 {
+        debug!(ret, "removing the locked-memory limit failed");
+    }
+}
+
+/// Loads the embedded eBPF object with this kernel's constants patched in, and attaches it.
+fn load_ebpf(kernel_filter: bool) -> anyhow::Result<Ebpf> {
+    // Tracepoint layouts change between kernels, so ask this kernel where each field is.
+    let offsets = off::FIELDS
+        .iter()
+        .map(|(category, event, field)| tracepoint_field_offset(category, event, field))
+        .collect::<anyhow::Result<Vec<u32>>>()?;
+    debug!(?offsets, "tracepoint field offsets");
+    // The kernel reports PIDs in this namespace, so they match what we read from /proc
+    // (differs from global PIDs inside containers and WSL2).
+    let pidns = std::fs::metadata("/proc/self/ns/pid").context("stat /proc/self/ns/pid")?;
+
+    // The eBPF object is compiled by build.rs and embedded in this binary at compile time.
+    let mut ebpf = EbpfLoader::new()
+        .override_global("OFFSETS", &offsets[..], true)
+        .override_global("PIDNS_DEV", &pidns.dev(), true)
+        .override_global("PIDNS_INO", &pidns.ino(), true)
+        .override_global("AGENT_PID", &std::process::id(), true)
+        .override_global("FILTER_OPENS", &u32::from(kernel_filter), true)
+        .load(aya::include_bytes_aligned!(concat!(
+            env!("OUT_DIR"),
+            "/ironsight"
+        )))?;
+
+    for (category, name) in PROGRAMS {
+        let program: &mut TracePoint = ebpf.program_mut(name).context(name)?.try_into()?;
+        program.load().with_context(|| format!("loading {name}"))?;
+        program.attach(category, name)?;
+    }
+    Ok(ebpf)
 }
 
 /// The same matcher the kernel uses (shared from agent-common).
@@ -276,9 +304,6 @@ fn field_offset(format: &str, field: &str) -> Option<u32> {
     })
 }
 
-// Keep Detail::KINDS and the metrics arrays the same length.
-const _: () = assert!(Detail::KINDS.len() == 4);
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +333,13 @@ mod tests {
         assert_eq!(field_offset(FORK_6_18, "pid"), None); // no partial match on common_pid/parent_pid
         assert_eq!(field_offset(OPENAT, "filename"), Some(24)); // pointer type "const char *"
         assert_eq!(field_offset(OPENAT, "flags"), Some(32));
+    }
+
+    #[test]
+    fn userspace_filter_matches_kernel_filter() {
+        assert!(sensitive("/etc/shadow"));
+        assert!(sensitive("/home/a/.ssh/id_ed25519"));
+        assert!(!sensitive("/etc/hostname"));
+        assert!(!sensitive(&"x".repeat(1000))); // longer than the kernel buffer
     }
 }

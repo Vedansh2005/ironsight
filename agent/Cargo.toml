@@ -11,14 +11,15 @@ anyhow = { workspace = true, default-features = true }
 aya = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio", "ws"] }
 clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"] }
-env_logger = { workspace = true }
 libc = { workspace = true }
-log = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 serde_yaml_ng = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal", "time"] }
+toml = { workspace = true, features = ["parse", "serde", "std"] }
 tower-http = { workspace = true, features = ["fs"] }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "json", "ansi", "std"] }
 
 [dev-dependencies]
 proptest = { workspace = true, features = ["std"] }
