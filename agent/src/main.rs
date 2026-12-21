@@ -240,7 +240,14 @@ fn load_ebpf(kernel_filter: bool) -> anyhow::Result<Ebpf> {
     // Tracepoint layouts change between kernels, so ask this kernel where each field is.
     let offsets = off::FIELDS
         .iter()
-        .map(|(category, event, field)| tracepoint_field_offset(category, event, field))
+        .enumerate()
+        .map(|(i, (category, event, field))| {
+            match tracepoint_field_offset(category, event, field) {
+                // Optional fields only exist on newer kernels; 0 tells the program "absent".
+                Err(_) if off::OPTIONAL.contains(&i) => Ok(0),
+                result => result,
+            }
+        })
         .collect::<anyhow::Result<Vec<u32>>>()?;
     debug!(?offsets, "tracepoint field offsets");
     // The kernel reports PIDs in this namespace, so they match what we read from /proc
@@ -324,6 +331,11 @@ mod tests {
 \tfield:int dfd;\toffset:16;\tsize:8;\tsigned:0;
 \tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;
 \tfield:int flags;\toffset:32;\tsize:8;\tsigned:0;";
+    // Linux 7.0 (GitHub's runners): the kernel also copies the path into the record.
+    const OPENAT_7_0: &str = "\tfield:const char * filename;\toffset:24;\tsize:8;\tsigned:0;
+\tfield:int flags;\toffset:32;\tsize:8;\tsigned:0;
+\tfield:umode_t mode;\toffset:40;\tsize:8;\tsigned:0;
+\tfield:__data_loc char[] __filename_val;\toffset:48;\tsize:4;\tsigned:0;";
 
     #[test]
     fn finds_offsets_on_old_and_new_kernels() {
@@ -333,6 +345,9 @@ mod tests {
         assert_eq!(field_offset(FORK_6_18, "pid"), None); // no partial match on common_pid/parent_pid
         assert_eq!(field_offset(OPENAT, "filename"), Some(24)); // pointer type "const char *"
         assert_eq!(field_offset(OPENAT, "flags"), Some(32));
+        assert_eq!(field_offset(OPENAT, "__filename_val"), None); // optional: absent before 7.0
+        assert_eq!(field_offset(OPENAT_7_0, "__filename_val"), Some(48));
+        assert_eq!(field_offset(OPENAT_7_0, "filename"), Some(24)); // not confused with __filename_val
     }
 
     #[test]

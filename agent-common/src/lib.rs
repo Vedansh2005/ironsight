@@ -129,7 +129,13 @@ pub mod off {
     pub const NET_DADDR: usize = 12;
     pub const NET_SADDR_V6: usize = 13;
     pub const NET_DADDR_V6: usize = 14;
-    pub const COUNT: usize = 15;
+    /// Linux 7.0+ copies the opened path into the record (`__data_loc char[]`). Optional:
+    /// its offset is 0 on kernels without it (0 is never a real field offset here).
+    pub const OPENAT_FILENAME_VAL: usize = 15;
+    pub const COUNT: usize = 16;
+
+    /// Fields that older kernels don't have; their offset is 0 when missing.
+    pub const OPTIONAL: [usize; 1] = [OPENAT_FILENAME_VAL];
 
     /// (category, event, field) for each index above, in the same order.
     pub const FIELDS: [(&str, &str, &str); COUNT] = [
@@ -148,6 +154,7 @@ pub mod off {
         ("sock", "inet_sock_set_state", "daddr"),
         ("sock", "inet_sock_set_state", "saddr_v6"),
         ("sock", "inet_sock_set_state", "daddr_v6"),
+        ("syscalls", "sys_enter_openat", "__filename_val"),
     ];
 }
 

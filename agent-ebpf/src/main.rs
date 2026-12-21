@@ -230,14 +230,24 @@ pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
     let (Some(task), Some(path)) = (current(), SCRATCH.get_ptr_mut(0)) else {
         return 0;
     };
-    // SAFETY: the filename is a pointer into the calling process's memory;
-    // bpf_probe_read_user_str fails safely if it is bad. `path` is our per-CPU slot.
-    let len = unsafe {
-        let Ok(src) = ctx.read_at::<u64>(offset(off::OPENAT_FILENAME)) else {
+    // Linux 7.0+ copies the path into the record (__filename_val). Prefer that copy: reading
+    // the process's memory directly can fail there. Older kernels only have the pointer.
+    // SAFETY: both helpers fail safely on a bad address; `path` is our per-CPU slot.
+    let mut len = 0;
+    let val = offset(off::OPENAT_FILENAME_VAL);
+    if val != 0
+        && let Ok(loc) = unsafe { ctx.read_at::<u32>(val) }
+        && loc >> 16 > 1
+    {
+        let src = unsafe { ctx.as_ptr().cast::<u8>().add((loc & 0xffff) as usize) };
+        len = unsafe { bpf_probe_read_kernel_str(path.cast(), FILENAME_LEN as u32, src.cast()) };
+    }
+    if len <= 0 {
+        let Ok(src) = (unsafe { ctx.read_at::<u64>(offset(off::OPENAT_FILENAME)) }) else {
             return 0;
         };
-        bpf_probe_read_user_str(path.cast(), FILENAME_LEN as u32, src as *const _)
-    };
+        len = unsafe { bpf_probe_read_user_str(path.cast(), FILENAME_LEN as u32, src as *const _) };
+    }
     // In-kernel filter: most opens are uninteresting, so they never leave the kernel.
     // SAFETY: `path` is valid for FILENAME_LEN bytes; `len` includes the NUL.
     let filter = unsafe { read_volatile(&FILTER_OPENS) } != 0;
